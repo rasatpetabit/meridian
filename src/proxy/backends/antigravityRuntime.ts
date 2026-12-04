@@ -725,9 +725,9 @@ export class AntigravityRuntime {
     const options = { env: this.childEnv, signal: this.shutdown.signal }
     this.cliVersion = (await readAgProbe(this.executable, "version", options)).trim()
     // Validate the binary before asking it to inspect subscription configuration.
-    if (this.cliVersion !== "1.5.22") throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy 1.5.22. Validate a CLI upgrade before updating the compatibility gate.`)
+    if (this.cliVersion !== "1.5.24") throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy 1.5.24. Validate a CLI upgrade before updating the compatibility gate.`)
     const config = await readAgProbe(this.executable, "configuration", options)
-    // agy 1.5.5, 1.5.13 and 1.5.22 print the effective settings as a TSV block inside `response`,
+    // agy 1.5.5, 1.5.13 and 1.5.24 print the effective settings as a TSV block inside `response`,
     // replacing 1.2.7's command.data.config envelope. An explicit `false` credits
     // row is required: a missing or malformed row is indeterminate, not verified disabled.
     const envelope = z.object({ status: z.string(), response: z.string() }).parse(JSON.parse(config))

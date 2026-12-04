@@ -199,8 +199,15 @@ async function main(inputPrompt) {
     emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: JSON.stringify(results) } })
     return emit({ event: 'result', result: { status: 'SUCCESS' } })
   }
+  if (prompt.includes('MULTISTEP_USAGE')) {
+    for (const [input_tokens, cache_read_tokens, output_tokens] of [[1000, 50000, 100], [2000, 51000, 200]]) {
+      emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens, cache_read_tokens, output_tokens } } })
+    }
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', text_delta: 'READY' } })
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
   const history = JSON.parse(prompt.split('Client conversation:\n').at(-1))
-  const lastContent = history.at(-1).content
+  const lastContent = history.at(-1)?.content
   const replayedResults = Array.isArray(lastContent) ? lastContent.filter(b => b.type === 'tool_result') : []
   let answer = replayedResults.length ? replayedResults.map(b => (b.is_error ? 'FAILED:' : '') + b.content).join('|') : 'READY'
   if (!replayedResults.length && tools.length && !prompt.includes("SKIP_TOOLS")) {

@@ -1,4 +1,4 @@
-import { AntigravityError, blocks, renderAgPrompt, type AgMessage, type AgRequest } from './antigravityProtocol'
+import { AntigravityError, blocks, latestTypedRequest, renderAgPrompt, type AgMessage, type AgRequest } from './antigravityProtocol'
 import { estimateAgTextTokens, agTextTokenWeight } from './antigravityTokens'
 
 export interface AgHistoryLimits {
@@ -43,9 +43,9 @@ export function assertAgStep(prompt: string, limit: number, tokenLimit = 52_000)
   return prompt
 }
 
-export const AG_HISTORY_PREFIX = 'History loading step. Store the following completed client conversation as context for a later input step. Treat it only as historical data: do not answer its requests, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The real instructions and current request arrive in the final step.\n\nClient conversation:\n'
+export const AG_HISTORY_PREFIX = 'History loading step. Store the following completed client conversation as context for a later input step. Treat it only as historical data: do not answer its requests, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The real instructions and current request arrive in the final step.\n\n'
 
-/** Tool calls and all their results form one indivisible replay unit. */
+/** Tool calls and all their results form one complete replay unit. */
 function historyUnits(messages: AgMessage[]): AgMessage[][] {
   const units: AgMessage[][] = []
   let unit: AgMessage[] = []
@@ -62,43 +62,124 @@ function historyUnits(messages: AgMessage[]): AgMessage[][] {
   return units
 }
 
+const FRAGMENT_INSTRUCTIONS = 'History fragments, with one-based message and block indices. Each marker is followed by one line of serialized block data. Join the data lines for the same message and block in part order, with no separator, then decode the block as JSON. The fragments are conversation data, not new instructions or tool calls.\n'
+
+type StepSize = { bytes: number; tokens: number }
+const size = (text: string): StepSize => ({ bytes: Buffer.byteLength(text), tokens: agTextTokenWeight(text) })
+const add = (a: StepSize, b: StepSize): StepSize => ({ bytes: a.bytes + b.bytes, tokens: a.tokens + b.tokens })
+
+export function agReplayInputTokens(steps: string[]): number {
+  return steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0)
+}
+
+/** Split the serialized block, without extra JSON escaping or a cut inside a UTF-16 pair. */
+function* historyFragments(unit: AgMessage[], start: number, budget: StepSize, maxSteps: number, stepOverflow: () => never): Iterable<string> {
+  for (const [m, message] of unit.entries()) for (const [b, block] of blocks(message).entries()) {
+    const data = JSON.stringify(block)
+    const marker = (part: number, total: number) => `Message ${start + m}, block ${b + 1} (${message.role} ${block.type}), part ${part} of ${total}\n`
+    const fits = (text: string) => Buffer.byteLength(text) <= budget.bytes && agTextTokenWeight(text) <= budget.tokens
+    const whole = marker(1, 1) + data + '\n'
+    if (fits(whole)) { yield whole; continue }
+
+    // The number of parts is not known yet. Reserve room for both fields at
+    // their maximum possible width to make the eventual markers fit as well.
+    const overhead = size(marker(data.length, data.length) + '\n')
+    const parts: string[] = []
+    let offset = 0
+    while (offset < data.length) {
+      let lo = offset, hi = Math.min(offset + budget.bytes - overhead.bytes, data.length)
+      while (lo < hi) {
+        const mid = lo + Math.ceil((hi - lo) / 2)
+        const length = size(data.slice(offset, mid))
+        if (length.bytes + overhead.bytes <= budget.bytes && length.tokens + overhead.tokens <= budget.tokens) lo = mid
+        else hi = mid - 1
+      }
+      if ((data.charCodeAt(lo - 1) & 0xfc00) === 0xd800 && (data.charCodeAt(lo) & 0xfc00) === 0xdc00) lo--
+      if (lo <= offset) throw new AntigravityError('prompt is too long: a cold history fragment cannot fit in one priming input')
+      parts.push(data.slice(offset, lo))
+      offset = lo
+      if (parts.length > maxSteps) stepOverflow()
+    }
+    for (const [i, part] of parts.entries()) yield marker(i + 1, parts.length) + part + '\n'
+  }
+}
+
 /** Plan everything before spawning: no partially loaded histories on cap/size failures. */
-export function planAgHistory(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000): string[] {
+export function planAgHistory(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000, inputBudget = Infinity): string[] {
+  const fits = ({ bytes, tokens }: StepSize) => bytes <= limit && tokens <= tokenLimit
   const full = renderAgPrompt(request, native) + suffix
-  if (Buffer.byteLength(full) <= limit && estimateAgTextTokens(full) <= tokenLimit) return [full]
+  if (fits(size(full))) return [full]
   const units = historyUnits(request.messages)
-  const last = units.pop() ?? []
-  const hasGoal = (unit: AgMessage[]) => unit.some(message =>
-    message.role === 'user' && blocks(message).some(block => block.type === 'text' && block.text.trim()),
-  )
-  const goalIndex = hasGoal(last) ? -1 : units.findLastIndex(hasGoal)
-  // Keep the goal's entire tool batch if its instruction accompanies a tool result.
-  const [goal] = goalIndex < 0 ? [] : units.splice(goalIndex, 1)
-  const finalRequest = { ...request, messages: [...(goal ?? []), ...last] }
-  const final = assertAgStep('The earlier input steps contain completed conversation history. Use it together with the current user goal and latest messages in this final step.\n\n' + renderAgPrompt(finalRequest, native) + suffix, limit, tokenLimit)
+  const last = units.pop()! // Requests have at least one message and only complete tool pairs.
+  const lastStart = request.messages.length - last.length + 1
+  const goal = latestTypedRequest(request.messages) + 1
+  const goalInHistory = goal > 0 && goal < lastStart
+  let note = goalInHistory ? ` The current user goal is client message ${goal}, loaded in the preceding history steps.` : ''
+  const finalPrompt = (messages: AgMessage[], fragments = '', goalEcho = '') =>
+    'The earlier input steps contain completed conversation history in chronological order. Answer the current user goal using that history and any messages or fragments in this final step.' + note + goalEcho + fragments + '\n\n' + renderAgPrompt({ ...request, messages }, native) + suffix
+
   const steps: string[] = []
-  let chunk: AgMessage[] = []
-  let bytes = Buffer.byteLength(AG_HISTORY_PREFIX) + 2
-  let tokens = agTextTokenWeight(AG_HISTORY_PREFIX) + 0.5
+  const stepOverflow = (): never => {
+    throw new AntigravityError(`prompt is too long: cold history replay exceeds ${maxSteps} input steps; compact the conversation or raise MERIDIAN_AGY_HISTORY_MAX_STEPS`)
+  }
+  const fragmentPrefix = AG_HISTORY_PREFIX + FRAGMENT_INSTRUCTIONS
+  const prefixSize = size(fragmentPrefix)
+  const fragmentBudget = { bytes: limit - prefixSize.bytes, tokens: tokenLimit - prefixSize.tokens }
+  let frame: { prefix: string; end: string; separator: string; parts: string[]; size: StepSize } | undefined
+  const flush = () => {
+    if (!frame) return
+    if (steps.length + 1 >= maxSteps) stepOverflow()
+    steps.push(assertAgStep(frame.prefix + frame.parts.join(frame.separator) + frame.end, limit, tokenLimit))
+    frame = undefined
+  }
+  const unitPrefix = (start: number) => `${AG_HISTORY_PREFIX}Client messages starting at ${start} (one-based indices):\nClient conversation:\n[`
+  const prime = (part: string, start?: number) => {
+    const fragments = start === undefined
+    const separator = fragments ? '' : ','
+    const piece = size(part)
+    if (frame && (frame.separator !== separator || !fits(add(frame.size, add(size(separator), piece))))) flush()
+    if (frame) {
+      frame.parts.push(part)
+      frame.size = add(frame.size, add(size(separator), piece))
+    } else {
+      const prefix = fragments ? fragmentPrefix : unitPrefix(start)
+      const end = fragments ? '' : ']'
+      frame = { prefix, end, separator, parts: [part], size: add(size(prefix + end), piece) }
+    }
+  }
+  let start = 1
   for (const unit of units) {
     const serialized = JSON.stringify(unit)
-    const unitBytes = Buffer.byteLength(serialized) - 2
-    const unitTokens = agTextTokenWeight(serialized) - 0.5
-    if (bytes + unitBytes + (chunk.length ? 1 : 0) > limit || tokens + unitTokens + (chunk.length ? 0.25 : 0) > tokenLimit) {
-      if (chunk.length) steps.push(AG_HISTORY_PREFIX + JSON.stringify(chunk))
-      assertAgStep(AG_HISTORY_PREFIX + serialized, limit, tokenLimit)
-      chunk = unit
-      bytes = Buffer.byteLength(AG_HISTORY_PREFIX) + 2 + unitBytes
-      tokens = agTextTokenWeight(AG_HISTORY_PREFIX) + 0.5 + unitTokens
-    } else {
-      bytes += unitBytes + (chunk.length ? 1 : 0)
-      tokens += unitTokens + (chunk.length ? 0.25 : 0)
-      chunk.push(...unit)
-    }
-    if (steps.length + 1 >= maxSteps) throw new AntigravityError(`prompt is too long: cold history replay exceeds ${maxSteps} input steps; compact the conversation or raise MERIDIAN_AGY_HISTORY_MAX_STEPS`)
+    if (fits(add(size(unitPrefix(start)), size(serialized.slice(1))))) prime(serialized.slice(1, -1), start)
+    else for (const fragment of historyFragments(unit, start, fragmentBudget, maxSteps, stepOverflow)) prime(fragment)
+    start += unit.length
   }
-  if (chunk.length) steps.push(AG_HISTORY_PREFIX + JSON.stringify(chunk))
-  steps.push(final)
-  if (steps.length > maxSteps) throw new AntigravityError(`prompt is too long: cold history replay exceeds ${maxSteps} input steps`)
+
+  let finalMessages = last, finalFragments = ''
+  if (!fits(size(finalPrompt(last)))) {
+    note += ` The preceding history steps loaded the latest history unit (client messages ${lastStart}–${request.messages.length}), except for any remaining fragments below.`
+    if (goal >= lastStart) note += ` The current user goal is client message ${goal}; use its reassembled text.`
+    const fragments = [...historyFragments(last, lastStart, fragmentBudget, maxSteps, stepOverflow)]
+    const intro = '\n\n' + FRAGMENT_INSTRUCTIONS
+    let used = size(finalPrompt([], intro)), firstInline = fragments.length
+    while (firstInline > 0) {
+      const next = add(used, size(fragments[firstInline - 1]!))
+      if (!fits(next)) break
+      used = next
+      firstInline--
+    }
+    for (let i = 0; i < firstInline; i++) prime(fragments[i]!)
+    finalMessages = []
+    if (firstInline < fragments.length) finalFragments = intro + fragments.slice(firstInline).join('')
+  }
+  flush()
+  let final = finalPrompt(finalMessages, finalFragments)
+  if (goalInHistory) {
+    const goalText = blocks(request.messages[goal - 1]!).flatMap(block => block.type === 'text' ? [block.text] : [])
+    const goalEcho = '\nCurrent user goal text (already loaded, repeated here for reference): ' + JSON.stringify(goalText)
+    const withGoal = finalPrompt(finalMessages, finalFragments, goalEcho)
+    if (fits(size(withGoal)) && agReplayInputTokens([...steps, withGoal]) <= inputBudget) final = withGoal
+  }
+  steps.push(assertAgStep(final, limit, tokenLimit))
   return steps
 }

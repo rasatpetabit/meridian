@@ -219,12 +219,12 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_TURN_MAX_DURATION_MS` | `7200000` | Absolute per-turn deadline including client tool waits; also passed as CLI `--print-timeout` on every turn (including tool-less turns) |
 | `MERIDIAN_AGY_TOOL_TIMEOUT_MS` | `60000` | Pending client tool-result deadline |
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
-| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last; a current request that alone does not fit returns 400 `prompt is too long`. `0` disables it. |
-| `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
+| `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Single-input cold replay may shorten older history to fit. `0` disables this guard, not the separate history-step byte limit. |
+| `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, including each priming input, independently of the byte guard; 1–63000. |
 | `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `480000` | Estimated context safety budget derived from a 512K model window; 1–512000. Includes an output reserve. This is not a provider limit or a retention guarantee. |
-| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input. |
-| `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each experimental replay input; 1–190000. |
-| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total experimental replay inputs including the final request; 1–64. |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay, including splitting oversized text, tool results and tool arguments. The default is one trimmed input. |
+| `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Additional UTF-8 byte cap for each input in a chunked replay plan (including the final input); 1–190000. |
+| `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Maximum inputs in a chunked replay plan, including the final request; 1–64. If planning exceeds this count, Meridian tries single-input cold trim. |
 
 The context safety budget is selected before cold replay and continuation.
 `gpt-oss-120b-medium` defaults to 120,000 tokens, leaving headroom below the
@@ -274,9 +274,12 @@ allowToolBridge, maxConcurrent, turnTimeoutMs, turnMaxDurationMs, pendingToolTim
   native hard output-token cap. Health reports this as `advisory`.
 - CLI-reported terminal permission denial is an error even when terminal status
   says `SUCCESS`. Individual denied tool attempts may be recovered by the CLI. Interrupted or malformed streams never receive a success stop.
-- Usage is accumulated from per-step usage for each HTTP response, avoiding
-  double-counting cumulative CLI conversation totals. The CLI reports uncached input and cached reads separately; Meridian preserves
-  them as `input_tokens` and `cache_read_input_tokens` without subtracting twice.
+- For each HTTP response, the last agy step with usage supplies `input_tokens`
+  and `cache_read_input_tokens` (uncached input and cached reads, respectively).
+  Meridian sums `output_tokens` across the response's steps. OpenAI-compatible
+  routes translate the same usage. Request telemetry still sums all observed
+  step usage, including history priming, to show the work in that request rather
+  than the latest input size.
 - Fresh replay, full native prompt inheritance and account quotas can make
   this less efficient than Claude's existing resume implementation.
 
@@ -656,27 +659,46 @@ and a multi-megabyte image request through production Node and live CLI vision.
 
 ## Warm context and cold replay
 
-Matching live conversations already submit only the new input. The per-step
-and context budgets bound how far that reuse can grow. On context exhaustion,
-the next ordinary continuation starts a fresh trimmed conversation, which can
-then reuse its process again. A cold replay can shorten or omit older completed
-turns. The latest user instruction and complete retained tool pairs are kept.
-If the latest content still cannot fit, the request fails explicitly.
-The step estimate reserves one token per non-ASCII UTF-8 byte, intentionally
-overestimating many dense CJK inputs. With the default settings, a CJK-only input
-around 54 KB may now need splitting even though it fit the older byte guard.
-The 52,000 and 480,000 defaults are safety margins below the observed 64,000
-single-step limit and the reported 512,000 model window, respectively.
+Matching live conversations submit only the new input. Warm admission uses
+estimated submitted inputs or the highest reported input plus cached reads for
+any single step, whichever is larger, together with observed output and an
+output reserve. On context exhaustion, the next ordinary continuation starts a
+fresh conversation, which can then reuse its process again. The default cold
+replay is a single bounded input: it can shorten or omit older history, keeps
+the latest user instruction and complete retained tool pairs, and returns 400
+if the newest complete turn still cannot fit.
 
-Optional chunking sends old history in separate priming inputs with tools
-disabled. Each completed input must be identified before the next is sent.
-Priming output is not part of the client answer; its usage is counted in
-telemetry. Structured output or native browser/subagent grants use one bounded
-cold input. Dense histories with tools have encountered native subscriber lag
-even when each planned step fits, so chunking remains opt-in.
-The final input explicitly includes the most recent user goal when the last
-unit is only a tool result. Plans exceeding the step count or an indivisible
-unit's input budget fail before starting the model.
+The step estimate reserves one token per non-ASCII UTF-8 byte, intentionally
+overestimating many dense CJK inputs. A CJK-only input around 54 KB can exceed the
+step token budget even if it fits the byte guard. The 52,000 and 480,000 defaults
+are safety margins below the observed 64,000 single-step limit and the reported
+512,000 model window, respectively.
+
+Optional chunking sends complete history in order. Oversized replay units are
+serialized in fragments marked with one-based message and block indices and
+part number, so text, tool arguments and results can be reconstructed without
+omission. A tool batch remains one logical unit even if its blocks span
+multiple inputs. The final input carries the system instructions, the latest
+unit and the current user goal where they fit. It identifies goal text and any
+latest-unit fragments loaded in preceding inputs instead of silently dropping
+them. This includes a goal followed only by tool results.
+
+Priming disables all tools. Each completed input must be identified before the
+next is sent. Priming output is not part of the client answer; its usage is
+counted in telemetry. If chunked planning hits a per-input or step-count limit,
+Meridian tries the default single-input trim and returns its error if that also
+fails. History estimated above the context budget (including the output reserve
+and, for the completed plan, per-step overhead) returns 400 before any replay
+input is sent. Structured output or native browser/subagent grants keep the
+single-input policy.
+
+At the defaults, the 180,000-byte cap is about 45,000 estimated ASCII tokens
+before markers. A single roughly 260,000-token ASCII message with about 60 KB of
+system instructions takes seven total inputs in the fixture. The default
+12-step cap leaves room in that example; byte density, whole-unit boundaries and
+final instructions affect the actual count. Each priming input adds latency and
+provider work. Dense tool histories have encountered native subscriber lag even
+when the plan fits, so chunking remains opt-in.
 
 ## What the remaining limits mean
 

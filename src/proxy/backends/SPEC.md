@@ -112,9 +112,10 @@ submitted inputs. The count endpoint and the guard use a conservative estimate
 that accounts for dense Unicode text. Neither supplies the provider tokenizer.
 This estimate can reject dense Unicode inputs that fit the former byte-only
 guard; the 52,000 step budget is a safety margin, not a measured cutoff.
-A separate estimated context budget reserves output space and uses submitted
-inputs, observed output and reported input usage. Reused processes take only
-new messages or results. A user message sent to a reused or restored
+A separate estimated context budget reserves output space and uses the greater
+of estimated submitted inputs or the highest uncached-plus-cached input reported
+by a single step, plus observed output. Reused processes take only new messages
+or results. A user message sent to a reused or restored
 conversation describes the JSON as the new input and directs the backend to
 use earlier answers and completed tool calls from the same conversation. The
 warm admission estimate includes this prompt text. When a continuation would
@@ -129,13 +130,25 @@ IDs.
 Cold replay defaults to one bounded input. It retains the latest user request
 and intact retained tool pairs, using middle omission and, when necessary,
 dropping older completed units. The operator can opt into multi-step history
-loading. This experimental path submits complete historical units, denies
-actions during priming, requires a new indexed input marker for each step and
-does not expose priming text or usage as the final answer. Structured output
-and native capability grants use the single-input policy. Priming failures do
-not retry automatically; a normally completed priming step need not emit a
-visible acknowledgement. When the newest unit is a tool batch, its final
-input also carries the latest typed user goal in its own complete unit.
+loading. It preserves chronological order and keeps tool batches logically
+complete. Oversized units are sent as lossless serialized block fragments,
+identified by message and block indices and part number. The final input renders
+the system instructions and keeps the latest unit and latest typed user goal
+where they fit. It explicitly references preceding fragments of the latest unit
+and any already-loaded goal text rather than moving their original messages or
+silently omitting them. Per-step planning and step-count errors may fall back to
+single-input trim; a plan that exceeds the total context budget fails explicitly.
+
+The experimental path denies actions during priming, requires a new indexed
+input marker for each step and excludes priming text and usage from the client
+answer. Structured output and native capability grants use the single-input
+policy. Priming failures do not retry automatically; a normally completed
+priming step need not emit a visible acknowledgement.
+
+Client usage on Messages and translated OpenAI routes reports the last
+usage-bearing step's uncached and cached input and sums the response's output
+across steps. Request telemetry sums usage across all observed steps, including
+priming; these totals measure work across the request, not context occupancy.
 
 ## Request normalization
 

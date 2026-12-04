@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
 import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, renderAgPrompt, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
-import { agHistoryLimits, assertAgStep, planAgHistory } from "./antigravityHistory"
+import { agHistoryLimits, agReplayInputTokens, assertAgStep, planAgHistory } from "./antigravityHistory"
 import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { renderAgColdTrim } from "./antigravityColdTrim"
 
@@ -128,19 +128,30 @@ export class AntigravityRun {
     const { historyLimits: limits, promptBytes } = this.runtime
     const contextTokens = limits.contextBudget(request.model)
     const native = agNativeTools(this.runtime.options)
-    const maxTokens = Math.min(limits.stepTokens, contextTokens - (request.max_tokens ?? 8192) - 32)
+    const outputReserve = request.max_tokens ?? 8192
+    const maxTokens = Math.min(limits.stepTokens, contextTokens - outputReserve - 32)
     if (maxTokens < 1) throw new AntigravityError("prompt is too long: output reserve exceeds the estimated context budget")
     const full = renderAgPrompt(request, native, { continuation: this.restored !== undefined }) + this.promptSuffix
     if (this.restored) {
       this.checkContext(full, request.max_tokens)
       return [assertAgStep(full, promptBytes, maxTokens)]
     }
-    if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= maxTokens) return [full]
+    const fullTokens = estimateAgTextTokens(full)
+    if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && fullTokens <= maxTokens) return [full]
     if (limits.chunked && !request.output_config?.format &&
-      !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents &&
-      estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) <= contextTokens) {
-      const steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
-      if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) <= contextTokens) return steps
+      !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents) {
+      const contextError = () => new AntigravityError('prompt is too long: cold history replay exceeds the estimated Antigravity context budget')
+      if (fullTokens + outputReserve > contextTokens) throw contextError()
+      let steps: string[] | undefined
+      try {
+        steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens, contextTokens - outputReserve)
+      } catch (error) {
+        if (!(error instanceof AntigravityError) || !error.message.startsWith('prompt is too long:')) throw error
+      }
+      if (steps) {
+        if (agReplayInputTokens(steps) + outputReserve > contextTokens) throw contextError()
+        return steps
+      }
     }
     return [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: maxTokens, estimateTokens: estimateAgTextTokens })]
   }
@@ -255,7 +266,7 @@ export class AntigravityRun {
           if (this.steps.length > 1 && !this.acceptReplayFrame(event)) return
           const step = event.step_update
           if (step?.state === "DONE" && step.usage) {
-            this.reportedInput = Math.max(this.reportedInput, step.usage.input_tokens ?? 0)
+            this.reportedInput = Math.max(this.reportedInput, (step.usage.input_tokens ?? 0) + (step.usage.cache_read_tokens ?? 0))
             this.outputTokens += step.usage.output_tokens ?? 0
           }
           if (this.loadingHistory) {

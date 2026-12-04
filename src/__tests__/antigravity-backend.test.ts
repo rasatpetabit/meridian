@@ -29,6 +29,50 @@ const tool = { name: "lookup", input_schema: { type: "object", properties: { key
 const initial = (content = "Get receipt") => ({ model: "fixture-model", max_tokens: 100, messages: [{ role: "user", content }], tools: [tool] })
 afterEach(async () => { for (const close of closing.splice(0)) await close() })
 
+describe("Antigravity per-response usage", () => {
+  for (const stream of [false, true]) {
+    it(`reports only the last input and cache counts for Messages (stream=${stream})`, async () => {
+      const { send, runtime } = fixture()
+      const response = await send({ ...initial("MULTISTEP_USAGE"), stream })
+      expect(response.status).toBe(200)
+      const usage = stream
+        ? sseData(await response.text()).find(event => event.type === "message_delta")?.usage
+        : (await decode(response)).usage
+      expect(usage).toEqual({ input_tokens: 2000, cache_read_input_tokens: 51000, output_tokens: 300, cache_creation_input_tokens: 0 })
+      expect(runtime.requests[0]).toMatchObject({ inputTokens: 3000, cacheReadTokens: 101000, outputTokens: 300 })
+    })
+
+    it(`translates the usage for Chat Completions and Responses (stream=${stream})`, async () => {
+      const { server } = fixture()
+      const send = async (path: string, body: object) => {
+        const response = await server.app.fetch(new Request(`http://local/v1/${path}`, {
+          method: "POST", body: JSON.stringify({ model: "fixture-model", stream, ...body }),
+        }))
+        expect(response.status).toBe(200)
+        return response
+      }
+      const chat = await send("chat/completions", {
+        messages: [{ role: "user", content: "MULTISTEP_USAGE" }],
+        ...(stream && { stream_options: { include_usage: true } }),
+      })
+      const chatUsage = stream
+        ? sseData(await chat.text()).find(event => event.usage)?.usage
+        : (await chat.json() as { usage: unknown }).usage
+      expect(chatUsage).toMatchObject({ prompt_tokens: 53000, prompt_tokens_details: { cached_tokens: 51000 }, completion_tokens: 300, total_tokens: 53300 })
+
+      const responses = await send("responses", { input: "MULTISTEP_USAGE" })
+      const responsesUsage = stream
+        ? sseData(await responses.text()).find(event => event.type === "response.completed")?.response?.usage
+        : (await responses.json() as { usage: unknown }).usage
+      expect(responsesUsage).toMatchObject({ input_tokens: 53000, input_tokens_details: { cached_tokens: 51000 }, output_tokens: 300, total_tokens: 53300 })
+    })
+  }
+})
+
+function sseData(text: string): { type?: string; usage?: unknown; response?: { usage?: unknown } }[] {
+  return text.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)))
+}
+
 describe("Antigravity request contract", () => {
   for (const count of [129, 256]) it(`preserves all ${count} client tool definitions`, () => {
     const tools = Array.from({ length: count }, (_, index) => ({ ...tool, name: `lookup_${index + 1}` }))

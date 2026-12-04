@@ -165,6 +165,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     async function consume(emit?: (event: string, value: unknown) => void) {
       const content: AgBlock[] = []
       const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+      let totalInput = 0, totalCacheRead = 0
       let status = 200
       let failure: string | undefined
       let textOpen = false
@@ -186,7 +187,14 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
         while (true) {
           const event = await run.queue.next()
           if (event.kind === "error") throw event.error
-          if (event.kind === "usage") { usage.input_tokens += event.input; usage.output_tokens += event.output; usage.cache_read_input_tokens += event.cache; continue }
+          if (event.kind === "usage") {
+            usage.input_tokens = event.input
+            usage.cache_read_input_tokens = event.cache
+            usage.output_tokens += event.output
+            totalInput += event.input
+            totalCacheRead += event.cache
+            continue
+          }
           if (event.kind === "text") {
             if (forcedAgTool(body)) continue
             if (body.output_config?.format && body.stop_sequences?.some(stop => event.text.includes(stop))) throw new AntigravityError("A stop sequence occurs inside the structured result; truncation would violate the requested JSON schema", 422)
@@ -251,7 +259,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
             catch (error) { console.error("[antigravity] Interrupted-continuation recovery could not be recorded:", String(error)) }
           }
           const priming = run.historyUsage()
-          const metric = { conversationId: run.conversationId ?? run.id, continuation: run.continuation, requestId: id, timestamp: started, durationMs: Date.now() - started, model: body.model, status, error: failure, inputTokens: usage.input_tokens + priming.input, outputTokens: usage.output_tokens + priming.output, cacheReadTokens: usage.cache_read_input_tokens + priming.cache }
+          const metric = { conversationId: run.conversationId ?? run.id, continuation: run.continuation, requestId: id, timestamp: started, durationMs: Date.now() - started, model: body.model, status, error: failure, inputTokens: totalInput + priming.input, outputTokens: usage.output_tokens + priming.output, cacheReadTokens: totalCacheRead + priming.cache }
           runtime.record(metric)
           await runtime.plugins.observe("onTelemetry", metric, request.signal)
         } finally {

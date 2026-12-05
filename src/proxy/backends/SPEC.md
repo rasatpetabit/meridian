@@ -137,7 +137,7 @@ the system instructions and keeps the latest unit and latest typed user goal
 where they fit. It explicitly references preceding fragments of the latest unit
 and any already-loaded goal text rather than moving their original messages or
 silently omitting them. Per-step planning and step-count errors may fall back to
-single-input trim; a plan that exceeds the total context budget fails explicitly.
+single-input trim, and so does history or a plan that exceeds the total context budget.
 
 The experimental path denies actions during priming, requires a new indexed
 input marker for each step and excludes priming text and usage from the client

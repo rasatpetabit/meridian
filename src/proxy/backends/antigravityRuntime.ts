@@ -140,17 +140,16 @@ export class AntigravityRun {
     if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && fullTokens <= maxTokens) return [full]
     if (limits.chunked && !request.output_config?.format &&
       !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents) {
-      const contextError = () => new AntigravityError('prompt is too long: cold history replay exceeds the estimated Antigravity context budget')
-      if (fullTokens + outputReserve > contextTokens) throw contextError()
-      let steps: string[] | undefined
-      try {
-        steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens, contextTokens - outputReserve)
-      } catch (error) {
-        if (!(error instanceof AntigravityError) || !error.message.startsWith('prompt is too long:')) throw error
-      }
-      if (steps) {
-        if (agReplayInputTokens(steps) + outputReserve > contextTokens) throw contextError()
-        return steps
+      // History over the context budget keeps the pre-existing single-input trim below, as do
+      // plans that hit a per-input or step-count limit or whose total exceeds the budget.
+      if (fullTokens + outputReserve <= contextTokens) {
+        let steps: string[] | undefined
+        try {
+          steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens, contextTokens - outputReserve)
+        } catch (error) {
+          if (!(error instanceof AntigravityError) || !error.message.startsWith('prompt is too long:')) throw error
+        }
+        if (steps && agReplayInputTokens(steps) + outputReserve <= contextTokens) return steps
       }
     }
     return [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: maxTokens, estimateTokens: estimateAgTextTokens })]

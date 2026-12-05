@@ -220,26 +220,30 @@ describe("Antigravity context budgeting", () => {
     expect(reassemble(prompts, 3, 1)).toEqual(blocks(result!)[0]!)
   })
 
-  it("rejects chunked replay over the context budget before sending any input", async () => {
+  it("keeps the single-input trim for chunked replay over the context budget", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "90000"
     const { send, steps } = await fixture()
     const result = await send([...compactedHistory, text("SKIP_TOOLS NEWER_GOAL")])
-    expect(result.status).toBe(400)
-    expect(await resultMessage(result)).toContain("cold history replay exceeds the estimated Antigravity context budget")
-    await expect(steps()).rejects.toThrow("ENOENT")
+    expect(result.status).toBe(200)
+    const prompts = (await steps()).map(frame => frame.prompt)
+    expect(prompts).toHaveLength(1)
+    // The pre-existing single-input trim shortens or omits older content with an explicit note.
+    expect(prompts[0]).toMatch(/omitted by Meridian|Older completed turns may have been omitted/)
+    expect(prompts[0]).toContain("NEWER_GOAL")
   })
 
-  it("includes per-step headroom in the whole-plan context guard", async () => {
+  it("falls back to the single-input trim when per-step headroom exceeds the context budget", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     const messages = [text("x".repeat(260000)), text("SKIP_TOOLS NEWER_GOAL")]
     const full = parseAgRequest({ model, tools, max_tokens: 128, messages })
     process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = String(estimateAgTextTokens(renderAgPrompt(full)) + 128)
     const { send, steps } = await fixture()
     const response = await send(messages)
-    expect(response.status).toBe(400)
-    expect(await resultMessage(response)).toContain("cold history replay exceeds the estimated Antigravity context budget")
-    await expect(steps()).rejects.toThrow("ENOENT")
+    expect(response.status).toBe(200)
+    const prompts = (await steps()).map(frame => frame.prompt)
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]).toContain("NEWER_GOAL")
   })
 
   it("references a primed goal instead of repeating it when only the complete history fits the context budget", () => {

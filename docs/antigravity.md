@@ -688,8 +688,8 @@ next is sent. Priming output is not part of the client answer; its usage is
 counted in telemetry. If chunked planning hits a per-input or step-count limit,
 Meridian tries the default single-input trim and returns its error if that also
 fails. History estimated above the context budget (including the output reserve
-and, for the completed plan, per-step overhead) returns 400 before any replay
-input is sent. Structured output or native browser/subagent grants keep the
+and, for the completed plan, per-step overhead) also uses that single-input trim,
+as without chunking. Structured output or native browser/subagent grants keep the
 single-input policy.
 
 At the defaults, the 180,000-byte cap is about 45,000 estimated ASCII tokens

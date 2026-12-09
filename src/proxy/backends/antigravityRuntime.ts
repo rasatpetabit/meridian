@@ -15,7 +15,7 @@ import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
-import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, agToolDigest, renderAgPrompt, toolChoiceInstruction, contractKey, exactHistoryKey, historyKey, stable, type AgPromptOptions, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
+import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, blocks, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, agToolDigest, renderAgPrompt, toolChoiceInstruction, contractKey, exactHistoryKey, historyKey, stable, type AgBlock, type AgPromptOptions, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
 import { agHistoryLimits, agReplayInputTokens, assertAgStep, planAgHistory } from "./antigravityHistory"
 import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { renderAgColdTrim } from "./antigravityColdTrim"
@@ -65,6 +65,31 @@ function continuationOptionsFor(request: AgRequest, delivered?: { systemDigest: 
     omitSystem: delivered !== undefined && delivered.systemDigest === createHash("sha256").update(agSystemText(request)).digest("hex"),
     omitTools: delivered ? new Map(Object.entries(delivered.toolDigests)) : undefined,
   }
+}
+
+function approximateAttachmentMessages(messages: AgMessage[], workspace?: string): AgMessage[] {
+  const pathBase = workspace ?? "/tmp/meridian-agy-placeholder"
+  const placeholderBlock = (block: Exclude<AgBlock, { type: "tool_use" | "tool_result" }>): { type: "text"; text: string } => {
+    if (block.type === "text") return block
+    if (block.type === "image") {
+      const ext = block.source.type === "base64" ? block.source.media_type.split("/")[1] : "webp"
+      const mime = block.source.type === "base64" ? block.source.media_type : "image/webp"
+      return { type: "text", text: `Meridian image attachment (${mime}): use view_file (read_file in agy 1.5) to inspect exactly ${join(pathBase, `attachment-${"0".repeat(64)}.${ext}`)}` }
+    }
+    if (block.type === "document" && block.source.media_type === "text/plain") {
+      const text = block.source.type === "text" ? block.source.data : Buffer.from(block.source.data, "base64").toString("utf8")
+      return { type: "text", text: `Document ${block.title ?? "attachment"}:\n${text}` }
+    }
+    return { type: "text", text: `[${block.type} attachment]` }
+  }
+  return messages.map(message => ({
+    ...message,
+    content: blocks(message).map(block => {
+      if (block.type === "tool_use") return block
+      if (block.type === "tool_result") return Array.isArray(block.content) ? { ...block, content: block.content.map(placeholderBlock) } : block
+      return placeholderBlock(block)
+    }),
+  }))
 }
 
 export class AntigravityRun {
@@ -223,7 +248,7 @@ export class AntigravityRun {
       if (observed >= this.reportedOccupancy + this.writtenSinceReport) {
         this.reportedOccupancy = observed
         this.writtenSinceReport = 0
-      } else if (input >= this.reportedInput) {
+      } else if (input > this.reportedInput) {
         this.reportedOccupancy = Math.max(this.reportedOccupancy, observed)
         this.writtenSinceReport = 0
       } else {
@@ -244,11 +269,11 @@ export class AntigravityRun {
     const delta = { ...request, messages: request.messages.slice(this.history.length) }
     const options = this.continuationPromptOptions(request)
     const limits = this.runtime.historyLimits
-    if (limits.chunked && !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents && !hasAgImages(delta.messages)) {
+    if (limits.chunked && !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents) {
       const outputReserve = request.max_tokens ?? 8192
       const maxTokens = Math.min(limits.stepTokens, limits.contextBudget(request.model) - outputReserve - 32)
-      const prompt = renderAgPrompt(delta, agNativeTools(this.runtime.options), options) + this.promptSuffix
-      if ((this.runtime.promptBytes && Buffer.byteLength(prompt) > this.runtime.promptBytes) || estimateAgTextTokens(prompt) > maxTokens) return false
+      const prompt = renderAgPrompt({ ...delta, messages: approximateAttachmentMessages(delta.messages, this.workspace) }, agNativeTools(this.runtime.options), options) + this.promptSuffix
+      if (maxTokens < 1 || (this.runtime.promptBytes && Buffer.byteLength(prompt) > this.runtime.promptBytes) || estimateAgTextTokens(prompt) > maxTokens) return false
     }
     return this.contextFits(estimateAgTokens(delta, options).input_tokens, request.max_tokens)
   }
@@ -877,7 +902,7 @@ export class AntigravityRuntime {
     const options = continuationOptionsFor(request, snapshot.delivered)
     const outputReserve = request.max_tokens ?? 8192
     const maxTokens = Math.min(this.historyLimits.stepTokens, this.historyLimits.contextBudget(request.model) - outputReserve - 32)
-    const prompt = renderAgPrompt(delta, agNativeTools(this.options), options)
+    const prompt = renderAgPrompt({ ...delta, messages: approximateAttachmentMessages(delta.messages, snapshot.workspace) }, agNativeTools(this.options), options)
     if (maxTokens < 1 || estimateAgTextTokens(prompt) > maxTokens) return false
     if (this.promptBytes && Buffer.byteLength(prompt) > this.promptBytes) return false
     const written = estimateAgTokens({ ...request, messages: request.messages.slice(0, snapshot.count) }).input_tokens
@@ -909,8 +934,7 @@ export class AntigravityRuntime {
       if (signal?.aborted) throw new AntigravityError("Request cancelled", 499, "api_error")
       let restored = !reusable && estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) + 32 <= this.historyLimits.contextBudget(request.model) ? this.nativeSessions?.claim(request) : undefined
       if (restored && this.historyLimits.chunked && !request.output_config?.format && !this.options.allowNativeBrowser && !this.options.allowNativeSubagents) {
-        const deltaMessages = request.messages.slice(restored.count)
-        if (!hasAgImages(deltaMessages) && !this.restoredContinuationFits(request, restored)) {
+        if (!this.restoredContinuationFits(request, restored)) {
           const workspace = restored.workspace
           await rm(workspace, { recursive: true, force: true })
           this.nativeSessions?.release(workspace)

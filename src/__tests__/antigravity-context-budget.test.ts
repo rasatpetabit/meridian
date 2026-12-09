@@ -622,10 +622,10 @@ describe("Antigravity context budgeting", () => {
     expect(accepted.status).toBe(200)
   })
 
-  it("keeps tokens written since a lower or input-less usage report", async () => {
+  it("keeps tokens written since a lower, equal-input, or input-less usage report", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "120000"
-    for (const marker of ["OCCUPANCY_LOWER", "OCCUPANCY_ZERO_INPUT"]) {
+    for (const marker of ["OCCUPANCY_LOWER", "OCCUPANCY_ZERO_INPUT", "OCCUPANCY_REPORT:1:80000:0"]) {
       const { send, steps } = await fixture()
       const initial = [text("OCCUPANCY_REPORT:1:80000:1000")]
       expect((await send(initial)).status).toBe(200)
@@ -638,6 +638,29 @@ describe("Antigravity context budgeting", () => {
       expect(frames[1]!.pid).toBe(frames[0]!.pid)
       expect(frames.at(-1)!.pid).not.toBe(frames[0]!.pid)
     }
+  })
+
+  it("declines an oversized warm delta with an image into chunked replay while keeping small image deltas warm", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="
+    const imageBlock = { type: "image" as const, source: { type: "base64" as const, media_type: "image/png" as const, data: png1x1 } }
+    const { send, steps } = await fixture()
+    const first = [text("SKIP_TOOLS warm-img")]
+    expect((await send(first)).status).toBe(200)
+
+    const smallWithImg: AgMessage = { role: "user", content: [imageBlock, { type: "text", text: "SKIP_TOOLS tiny-img" }] }
+    const keptWarm = await send([...first, assistant("READY"), smallWithImg])
+    expect(keptWarm.status).toBe(200)
+    const afterSmall = (await steps()).filter(frame => !frame.followup)
+    expect(afterSmall).toHaveLength(2)
+    expect(afterSmall[1]!.pid).toBe(afterSmall[0]!.pid)
+
+    const hugeWithImg: AgMessage = { role: "user", content: [imageBlock, { type: "text", text: "SKIP_TOOLS " + "I".repeat(200_000) }] }
+    const replayed = await send([...first, assistant("READY"), smallWithImg, assistant("READY"), hugeWithImg])
+    expect(replayed.status).toBe(200)
+    const allFrames = (await steps()).filter(frame => !frame.followup)
+    expect(allFrames.at(-1)!.pid).not.toBe(afterSmall[0]!.pid)
+    expect(allFrames.some(frame => frame.pid === allFrames.at(-1)!.pid && frame.prompt.startsWith("History loading step."))).toBe(true)
   })
 })
 

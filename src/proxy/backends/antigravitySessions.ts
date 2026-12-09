@@ -5,7 +5,16 @@ import { z } from 'zod'
 import type { AntigravityOptions } from '../types'
 import { contractKey, exactHistoryKey, historyKey, hasAgImages, type AgRequest, type AgMessage } from './antigravityProtocol'
 import type { AgState } from './antigravityState'
-const snapshot = z.object({ conversationId: z.string().uuid(), workspace: z.string(), count: z.number().int().positive() })
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/)
+const snapshot = z.object({
+  conversationId: z.string().uuid(),
+  workspace: z.string(),
+  count: z.number().int().positive(),
+  delivered: z.object({
+    systemDigest: sha256,
+    toolDigests: z.record(z.string(), sha256),
+  }).optional(),
+})
 export type AgNativeSnapshot = z.infer<typeof snapshot>
 
 /** Only completed, joined CLI processes enter this cache; claiming consumes the mapping. */

@@ -112,10 +112,12 @@ submitted inputs. The count endpoint and the guard use a conservative estimate
 that accounts for dense Unicode text. Neither supplies the provider tokenizer.
 This estimate can reject dense Unicode inputs that fit the former byte-only
 guard; the 52,000 step budget is a safety margin, not a measured cutoff.
-A separate estimated context budget reserves output space and uses the greater
-of estimated submitted inputs or the highest uncached-plus-cached input reported
-by a single step, plus observed output. Reused processes take only new messages
-or results. A user message sent to a reused or restored
+A separate estimated context budget reserves output space. Admission uses the
+greater of estimated submitted input plus observed output, or the latest
+reported input (uncached plus cached) plus that step's own output and any
+tokens written since that report. Reported input already includes earlier
+steps' output, so cumulative output is not added on top of it. Reused processes
+take only new messages or results. A user message sent to a reused or restored
 conversation describes the JSON as the new input and directs the backend to
 use earlier answers and completed tool calls from the same conversation. The
 warm admission estimate includes this prompt text. When a continuation would
@@ -132,12 +134,25 @@ and intact retained tool pairs, using middle omission and, when necessary,
 dropping older completed units. The operator can opt into multi-step history
 loading. It preserves chronological order and keeps tool batches logically
 complete. Oversized units are sent as lossless serialized block fragments,
-identified by message and block indices and part number. The final input renders
-the system instructions and keeps the latest unit and latest typed user goal
-where they fit. It explicitly references preceding fragments of the latest unit
-and any already-loaded goal text rather than moving their original messages or
-silently omitting them. Per-step planning and step-count errors may fall back to
+identified by message and block indices and part number. The final input keeps the latest unit and latest typed user goal where they fit,
+and keeps system instructions and tool definitions inline when that still fits
+the step. When it does not, replay primes setup before history: system text
+first, then tool schemas (complete JSON objects, or fragments when one schema
+exceeds a step), then chronological history. Priming uses the history-loading
+prefix so the CLI treats it as setup. The final step names primed setup instead
+of repeating it, and offloads tools before system when offloading tools alone is
+enough. It explicitly references preceding fragments of the latest unit and any
+already-loaded goal text rather than moving their original messages or silently
+omitting them. Per-step planning and step-count errors may fall back to
 single-input trim, and so does history or a plan that exceeds the total context budget.
+
+A warm or restored continuation omits system instructions and tool schemas whose
+digests were already delivered on that conversation. Changed schemas, including
+`meridian_parallel` when its enum changes, are sent again. Snapshots store those
+digests; a snapshot without them does not omit setup. With chunked replay on, a
+warm or restored continuation that still exceeds the input step is retired and
+replayed from scratch instead of returning a step-limit error. Chunked replay off
+keeps that error.
 
 The experimental path denies actions during priming, requires a new indexed
 input marker for each step and excludes priming text and usage from the client

@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test"
+import { existsSync } from "node:fs"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { createAntigravityServer } from "../proxy/backends/antigravity"
-import { blocks, parseAgRequest, renderAgPrompt, type AgBlock, type AgMessage } from "../proxy/backends/antigravityProtocol"
+import { agToolDigest, availableAgTools, blocks, parallelAgTool, parseAgRequest, renderAgPrompt, type AgBlock, type AgMessage } from "../proxy/backends/antigravityProtocol"
 import { agHistoryLimits, agReplayInputTokens, planAgHistory } from "../proxy/backends/antigravityHistory"
 import { estimateAgTextTokens } from "../proxy/backends/antigravityTokens"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
@@ -66,20 +67,41 @@ function expectPairs(messages: AgMessage[]) {
   expect(pending.size).toBe(0)
 }
 
-async function fixture(priming?: string, persist = false) {
+async function fixture(priming?: string, persist = false, idleConversationMs?: number) {
   const directory = await mkdtemp(join(tmpdir(), "agy-context-budget-"))
   const path = join(directory, "steps.jsonl")
-  const runtime = new AntigravityRuntime({ executable, allowToolBridge: true, turnTimeoutMs: 5000, statePath: persist ? join(directory, "state.sqlite") : undefined })
+  const runtime = new AntigravityRuntime({ executable, allowToolBridge: true, turnTimeoutMs: 5000, idleConversationMs, statePath: persist ? join(directory, "state.sqlite") : undefined })
   runtime.childEnv.AGY_FIXTURE_CONTEXT_LOG = path
   if (priming) runtime.childEnv.AGY_FIXTURE_CONTEXT_PRIMING = priming
   const backend = createAntigravityServer({ ...DEFAULT_PROXY_CONFIG, backend: "antigravity" }, runtime)
   cleanup.push(backend.closeBackend, () => rm(directory, { recursive: true, force: true }))
-  const send = (messages: AgMessage[], options: { system?: string; max_tokens?: number } = {}) => backend.app.fetch(new Request("http://local/v1/messages", {
+  const send = (messages: AgMessage[], options: { system?: string; max_tokens?: number; tools?: unknown; tool_choice?: unknown } = {}) => backend.app.fetch(new Request("http://local/v1/messages", {
     method: "POST", body: JSON.stringify({ model, tools, max_tokens: 128, messages, ...options }),
   }))
-  const steps = async (): Promise<{ pid: number; prompt: string }[]> =>
-    (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line))
-  return { send, steps, runtime }
+  const steps = async (): Promise<{ pid: number; prompt: string; conversationId?: string; followup?: boolean }[]> =>
+    (await readFile(path, "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line))
+  return { send, steps, runtime, directory }
+}
+const pad = (label: string, bytes: number) => label + "x".repeat(Math.max(0, bytes - Buffer.byteLength(label)))
+const fatTool = (name: string, bytes: number) => ({ name, description: name + "_" + "T".repeat(Math.max(0, bytes - name.length - 1)), input_schema: { type: "object", properties: { key: { type: "string" } } } })
+function packedTools(prompts: string[]): unknown[] {
+  return prompts.flatMap(prompt => {
+    const at = prompt.indexOf("Client tool definitions (")
+    if (at < 0) return []
+    const jsonAt = prompt.indexOf("\n[", at)
+    return JSON.parse(prompt.slice(jsonAt + 1)) as unknown[]
+  })
+}
+function joinedMarked(prompts: string[], marker: string): string {
+  const parts: string[] = []
+  for (const prompt of prompts) {
+    const at = prompt.indexOf(marker)
+    if (at < 0) continue
+    const lineEnd = prompt.indexOf("\n", at)
+    const data = prompt.slice(lineEnd + 1)
+    parts.push(data.endsWith("\n") ? data.slice(0, -1) : data)
+  }
+  return parts.join("")
 }
 
 describe("Antigravity context budgeting", () => {
@@ -356,6 +378,266 @@ describe("Antigravity context budgeting", () => {
     expect(runtime.restored).toBe(1)
     expect(await resultMessage(response)).toContain("estimated")
     await expect(steps()).rejects.toThrow("ENOENT")
+  })
+
+  it("primes tool schemas and keeps a 108KB system with the latest batch inline", () => {
+    const system = pad("SYS108_", 108 * 1024)
+    const catalog = [fatTool("lookup", 70 * 1024)]
+    const summary = text("COMPACTION " + "s".repeat(120_000))
+    const latest: AgMessage[] = [
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "lookup", input: { key: "latest-batch" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "LATEST_BATCH" }] },
+    ]
+    const prompts = planAgHistory(parseAgRequest({ model, messages: [summary, ...latest], tools: catalog, system, max_tokens: 128 }), [], "", 180_000, 12, 52_000)
+    expectBounded(prompts)
+    expect(prompts.some(prompt => prompt.includes("Client tool definitions ("))).toBe(true)
+    expect(prompts.some(prompt => prompt.includes("Client system instructions, part"))).toBe(false)
+    const final = prompts.at(-1)!
+    expect(final).toContain(system)
+    expect(final).toContain("latest-batch")
+    expect(final).toContain("were loaded in the preceding history steps")
+    expect(final).not.toContain(catalog[0]!.description)
+    expect(prompts.some(prompt => prompt.includes("COMPACTION") && prompt.includes("s".repeat(1000)))).toBe(true)
+    expect(JSON.stringify(packedTools(prompts))).toContain(catalog[0]!.description!.slice(0, 1000))
+    expect(JSON.stringify(latest)).toBe(JSON.stringify(unpack(final)))
+  })
+
+  it("plans a 230KB system and tool envelope for a tiny turn and for compacted history", () => {
+    const system = pad("SYS104_", 104 * 1024)
+    const catalog = [fatTool("lookup", 122 * 1024)]
+    const limits = agHistoryLimits({})
+    const tiny = planAgHistory(parseAgRequest({ model, messages: [text("SKIP_TOOLS hi")], tools: catalog, system, max_tokens: 128 }), [], "", limits.stepBytes, limits.maxSteps, limits.stepTokens)
+    expectBounded(tiny)
+    expect(tiny.at(-1)).toContain("SKIP_TOOLS hi")
+    const summary = text("SUMMARY " + "s".repeat(80_000))
+    const history = planAgHistory(parseAgRequest({ model, messages: [summary, text("SKIP_TOOLS after")], tools: catalog, system, max_tokens: 65536 }), [], "", limits.stepBytes, limits.maxSteps, limits.stepTokens)
+    expectBounded(history)
+    expect(history.at(-1)).toContain("SKIP_TOOLS after")
+    expect(history.some(prompt => prompt.includes("SUMMARY") && prompt.includes("s".repeat(1000)))).toBe(true)
+  })
+
+  it("primes oversized system, then tool schemas, then history", () => {
+    const system = pad("SYS200_", 200_000)
+    const catalog = [fatTool("lookup", 200_000)]
+    const messages = [text("OLD " + "h".repeat(50_000)), text("SKIP_TOOLS NOW")]
+    const prompts = planAgHistory(parseAgRequest({ model, messages, tools: catalog, system, max_tokens: 128 }), [], "", 180_000, 12, 52_000)
+    expectBounded(prompts)
+    const systemAt = prompts.findIndex(prompt => prompt.includes("Client system instructions, part"))
+    const toolAt = prompts.findIndex(prompt => prompt.includes("Client tool definitions (") || prompt.includes("Tool 1 ("))
+    const historyAt = prompts.findIndex(prompt => prompt.includes("Message 1, block") || prompt.includes("Client messages starting"))
+    expect(systemAt).toBeGreaterThanOrEqual(0)
+    expect(toolAt).toBeGreaterThan(systemAt)
+    expect(historyAt).toBeGreaterThan(toolAt)
+    expect(prompts.at(-1)!).toContain("SKIP_TOOLS NOW")
+    expect(prompts.at(-1)!).not.toContain("SYS200_")
+    expect(joinedMarked(prompts, "Client system instructions, part ")).toBe(system)
+    const toolJson = joinedMarked(prompts, "Tool 2 (lookup), part ")
+    expect(JSON.parse(toolJson)).toMatchObject({ name: "lookup" })
+    expect(prompts.some(prompt => prompt.includes("OLD ") && prompt.includes("h".repeat(1000)))).toBe(true)
+  })
+
+  it("fragments dense Unicode system text and one oversized tool schema without splitting surrogate pairs", () => {
+    const system = "漢😀".repeat(20_000)
+    const prompts = planAgHistory(parseAgRequest({ model, messages: [text("SKIP_TOOLS cjk")], tools, system, max_tokens: 128 }), [], "", 180_000, 12, 52_000)
+    expectBounded(prompts)
+    expect(prompts.filter(prompt => prompt.includes("Client system instructions, part")).length).toBeGreaterThan(1)
+    expect(joinedMarked(prompts, "Client system instructions, part ")).toBe(system)
+    const catalog = [fatTool("lookup", 200_000)]
+    const oversized = planAgHistory(parseAgRequest({ model, messages: [text("SKIP_TOOLS one")], tools: catalog, system: "small-system", max_tokens: 128 }), [], "", 180_000, 12, 52_000)
+    expectBounded(oversized)
+    expect(oversized.at(-1)).toContain("small-system")
+    expect(oversized.at(-1)).not.toContain(catalog[0]!.description!.slice(0, 1000))
+    expect(JSON.parse(joinedMarked(oversized, "Tool 2 (lookup), part ")).description).toBe(catalog[0]!.description)
+  })
+
+  it("omits unchanged system and tools on a warm resume of a 28KB delta", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const system = pad("SYSTEM_MARKER_", 108 * 1024)
+    const catalog = [fatTool("lookup_a", 20 * 1024), fatTool("lookup_b", 50 * 1024)]
+    const { send, steps } = await fixture()
+    const firstMessages = [text("SKIP_TOOLS hello")]
+    expect((await send(firstMessages, { system, tools: catalog })).status).toBe(200)
+    const delta = "D".repeat(28 * 1024)
+    const second = await send([...firstMessages, assistant("READY"), text("SKIP_TOOLS " + delta)], { system, tools: catalog })
+    expect(second.status).toBe(200)
+    const frames = (await steps()).filter(frame => !frame.followup)
+    const continuation = frames.at(-1)!
+    expect(continuation.pid).toBe(frames[0]!.pid)
+    expect(Buffer.byteLength(continuation.prompt)).toBeLessThan(35_000)
+    expect(continuation.prompt).not.toContain("SYSTEM_MARKER_")
+    expect(continuation.prompt).not.toContain(catalog[0]!.description)
+    expect(continuation.prompt).not.toContain(catalog[1]!.description)
+    expect(continuation.prompt).toContain("already provided earlier in this conversation")
+  })
+
+  it("sends an expanded tool schema on the continuation prompt and omits schemas when a live resume narrows", async () => {
+    const system = "SYSTEM_MARKER"
+    const catalog = [fatTool("lookup_a", 1024), fatTool("lookup_b", 1024)]
+    const forced = parseAgRequest({ model, messages: [text("hello")], tools: catalog, system, max_tokens: 128, tool_choice: { type: "tool", name: "lookup_a" } })
+    const delivered = new Map<string, string>()
+    for (const tool of [...(parallelAgTool(forced) ? [parallelAgTool(forced)!] : []), ...availableAgTools(forced)]) delivered.set(tool.name, agToolDigest(tool))
+    const expanded = parseAgRequest({ model, messages: [text("widen")], tools: catalog, system, max_tokens: 128, tool_choice: { type: "auto" } })
+    const widened = renderAgPrompt(expanded, [], { continuation: true, omitSystem: true, omitTools: delivered })
+    expect(widened).not.toContain(system)
+    expect(widened).not.toContain(catalog[0]!.description)
+    expect(widened).toContain(catalog[1]!.description)
+    expect(widened).toContain(JSON.stringify(parallelAgTool(expanded)))
+    const { send, steps } = await fixture()
+    const firstMessages = [text("SKIP_TOOLS hello")]
+    expect((await send(firstMessages, { system, tools: catalog })).status).toBe(200)
+    const narrowedMessages = [...firstMessages, assistant("READY"), text("CALL_EXCLUDED:lookup_b narrow")]
+    const narrowed = await send(narrowedMessages, { system, tools: catalog, tool_choice: { type: "none" } })
+    expect(narrowed.status).toBe(200)
+    expect(await narrowed.json()).toMatchObject({ content: [{ type: "text", text: "EXCLUDED_REJECTED" }] })
+    const nonePrompt = (await steps()).filter(frame => !frame.followup).at(-1)!.prompt
+    expect(nonePrompt).not.toContain(catalog[0]!.description)
+    expect(nonePrompt).not.toContain(catalog[1]!.description)
+    expect(nonePrompt).not.toContain(system)
+    const forcedTurn = await send([...narrowedMessages, assistant("EXCLUDED_REJECTED"), text("narrowed-to-a")], { system, tools: catalog, tool_choice: { type: "tool", name: "lookup_a" } })
+    expect(forcedTurn.status).toBe(200)
+    const forcedBody = await forcedTurn.json() as { content: AgMessage["content"] }
+    const forcedCall = (Array.isArray(forcedBody.content) ? forcedBody.content : []).find(block => block.type === "tool_use")
+    expect(forcedCall && forcedCall.type === "tool_use" && forcedCall.name).toBe("lookup_a")
+    const forcedPrompt = (await steps()).filter(frame => !frame.followup).at(-1)!.prompt
+    expect(forcedPrompt).not.toContain(catalog[0]!.description)
+    expect(forcedPrompt).not.toContain(catalog[1]!.description)
+  })
+
+  it("restores with delivered digests omitted and replays a legacy snapshot that no longer fits one step", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const system = pad("RESTORED_SYSTEM_", 8 * 1024)
+    const { send, steps, runtime } = await fixture(undefined, true, 200)
+    const messages = [text("SKIP_TOOLS completed")]
+    const first = await send(messages, { system })
+    expect(first.status).toBe(200)
+    const run = [...runtime.runs.values()][0]!
+    await run.settled
+    const continued = [...messages, assistant("READY"), text("SKIP_TOOLS restored-delta")]
+    const second = await send(continued, { system })
+    expect(second.status).toBe(200)
+    expect(runtime.restored).toBe(1)
+    const restoredFrames = (await steps()).filter(frame => frame.prompt.includes("restored-delta"))
+    expect(restoredFrames).toHaveLength(1)
+    expect(restoredFrames[0]!.prompt).not.toContain("RESTORED_SYSTEM_")
+    expect(restoredFrames[0]!.prompt).toContain("already provided earlier in this conversation")
+    expect(restoredFrames[0]!.conversationId).toBe("22222222-2222-4222-8222-222222222222")
+
+    const legacySystem = pad("LEGACY_SYSTEM_", 200 * 1024)
+    const legacyTools = [fatTool("lookup", 200 * 1024)]
+    const legacyHistory = [text("SKIP_TOOLS legacy"), assistant("READY")]
+    const workspace = await mkdtemp(join(runtime.nativeSessions!.directory, "conversation-"))
+    runtime.nativeSessions!.save(parseAgRequest({ model, tools: legacyTools, system: legacySystem, max_tokens: 128, messages: [...legacyHistory, text("next")] }), legacyHistory, {
+      conversationId: "33333333-3333-4333-8333-333333333333", workspace, count: legacyHistory.length,
+    })
+    const legacy = await send([...legacyHistory, text("SKIP_TOOLS legacy-next")], { system: legacySystem, tools: legacyTools })
+    expect(legacy.status).toBe(200)
+    expect(runtime.restored).toBe(1)
+    expect(existsSync(workspace)).toBe(false)
+    const logged = await steps()
+    expect(logged.some(frame => frame.prompt.includes("LEGACY_SYSTEM_"))).toBe(true)
+    expect(logged.some(frame => frame.prompt.includes("legacy-next"))).toBe(true)
+    expect(logged.every(frame => frame.conversationId !== "33333333-3333-4333-8333-333333333333")).toBe(true)
+  })
+
+  it("declines an oversized warm delta into chunked replay and keeps the 400 when chunking is off", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    const chunked = await fixture()
+    expect((await chunked.send([text("SKIP_TOOLS warm")])).status).toBe(200)
+    const huge = "SKIP_TOOLS " + "W".repeat(200_000)
+    const replayed = await chunked.send([text("SKIP_TOOLS warm"), assistant("READY"), text(huge)])
+    expect(replayed.status).toBe(200)
+    const frames = await chunked.steps()
+    expect(frames.at(-1)!.pid).not.toBe(frames[0]!.pid)
+    expect(frames.some(frame => frame.pid !== frames[0]!.pid && frame.prompt.includes("SKIP_TOOLS"))).toBe(true)
+    expect(frames.some(frame => frame.pid !== frames[0]!.pid && frame.prompt.startsWith("History loading step."))).toBe(true)
+
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "0"
+    const single = await fixture()
+    expect((await single.send([text("SKIP_TOOLS warm")])).status).toBe(200)
+    const rejected = await single.send([text("SKIP_TOOLS warm"), assistant("READY"), text(huge)])
+    expect(rejected.status).toBe(400)
+    expect(await resultMessage(rejected)).toContain("bytes >")
+    expect(await single.steps()).toHaveLength(1)
+  })
+
+  it("omits delivered tool schemas on accept and sends a newly exposed tool with the updated parallel schema", async () => {
+    const catalog = [fatTool("lookup_a", 2048), fatTool("lookup_b", 2048)]
+    const { send, steps } = await fixture()
+    const messages = [text("use the tool")]
+    const first = await send(messages, { tools: catalog, tool_choice: { type: "tool", name: "lookup_a" } })
+    expect(first.status).toBe(200)
+    const reply = await first.json() as { content: AgMessage["content"] }
+    const call = (Array.isArray(reply.content) ? reply.content : []).find(block => block.type === "tool_use")
+    if (!call || call.type !== "tool_use") throw new Error("expected a tool call")
+    expect(call.name).toBe("lookup_a")
+    const expanded = await send([
+      ...messages,
+      { role: "assistant", content: reply.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "receipt" }] },
+    ], { tools: catalog, tool_choice: { type: "auto" } })
+    expect(expanded.status).toBe(200)
+    const followup = (await steps()).find(frame => frame.followup)!.prompt
+    expect(followup).toContain(catalog[1]!.description)
+    expect(followup).toContain("meridian_parallel")
+    expect(followup).not.toContain(catalog[0]!.description)
+
+    const again = [text("use the tool again")]
+    const broad = await send(again, { tools: catalog })
+    const broadReply = await broad.json() as { content: AgMessage["content"] }
+    const broadCall = (Array.isArray(broadReply.content) ? broadReply.content : []).find(block => block.type === "tool_use")
+    if (!broadCall || broadCall.type !== "tool_use") throw new Error("expected a tool call")
+    const narrowed = await send([
+      ...again,
+      { role: "assistant", content: broadReply.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: broadCall.id, content: "receipt" }] },
+    ], { tools: catalog, tool_choice: { type: "none" } })
+    expect(narrowed.status).toBe(200)
+    const narrowedFollowup = (await steps()).filter(frame => frame.followup).at(-1)!.prompt
+    expect(narrowedFollowup).not.toContain(catalog[0]!.description)
+    expect(narrowedFollowup).not.toContain(catalog[1]!.description)
+  })
+
+  it("does not double-count cumulative output when deciding the next warm turn or tool result", async () => {
+    const { send, steps } = await fixture()
+    const firstMessages = [text("OCCUPANCY_REPORT:10:340000:15000")]
+    const first = await send(firstMessages, { max_tokens: 65536 })
+    expect(first.status).toBe(200)
+    const second = await send([...firstMessages, assistant("OCCUPANCY_DONE"), text("SKIP_TOOLS still-warm")], { max_tokens: 65536 })
+    expect(second.status).toBe(200)
+    const frames = await steps()
+    expect(frames[1]!.pid).toBe(frames[0]!.pid)
+
+    const loop = await fixture()
+    const loopMessages = [text("OCCUPANCY_TOOL:10:340000:15000")]
+    const called = await loop.send(loopMessages, { max_tokens: 65536 })
+    expect(called.status).toBe(200)
+    const calledBody = await called.json() as { content: AgMessage["content"] }
+    const tool = (Array.isArray(calledBody.content) ? calledBody.content : []).find(block => block.type === "tool_use")
+    if (!tool || tool.type !== "tool_use") throw new Error("expected a tool call")
+    const accepted = await loop.send([
+      ...loopMessages,
+      { role: "assistant", content: calledBody.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: tool.id, content: "done" }] },
+    ], { max_tokens: 65536 })
+    expect(accepted.status).toBe(200)
+  })
+
+  it("keeps tokens written since a lower or input-less usage report", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "120000"
+    for (const marker of ["OCCUPANCY_LOWER", "OCCUPANCY_ZERO_INPUT"]) {
+      const { send, steps } = await fixture()
+      const initial = [text("OCCUPANCY_REPORT:1:80000:1000")]
+      expect((await send(initial)).status).toBe(200)
+      const written = "W".repeat(90_000)
+      const second = await send([...initial, assistant("OCCUPANCY_DONE"), text(`${marker} ${written}`)])
+      expect(second.status).toBe(200)
+      const third = await send([...initial, assistant("OCCUPANCY_DONE"), text(`${marker} ${written}`), assistant("OCCUPANCY_DONE"), text(`${marker} ${"X".repeat(90_000)}`)])
+      expect(third.status).toBe(200)
+      const frames = (await steps()).filter(frame => !frame.followup)
+      expect(frames[1]!.pid).toBe(frames[0]!.pid)
+      expect(frames.at(-1)!.pid).not.toBe(frames[0]!.pid)
+    }
   })
 })
 

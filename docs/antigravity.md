@@ -152,7 +152,10 @@ correlation. A synthetic `meridian_parallel` MCP tool also submits 2–16 indepe
 actions atomically. `disable_parallel_tool_use: true` delivers them serially. Unchanged live continuations remain bound to their original process.
 
 Matching ordinary turns reuse the same live CLI process and send only new user
-messages. This preserves native conversation/cache affinity while that process
+messages. Unchanged system instructions and tool schemas already delivered on
+that conversation are not repeated; a changed or newly exposed tool schema is.
+Completed snapshots remember those digests so a restored process can omit them
+too. Older snapshots without the digests send the full setup again. This preserves native conversation/cache affinity while that process
 lives; cache hits and quota savings remain provider-dependent. Exact history,
 model, instructions, tools and output controls must match. Edits, forks after a
 branch advances, compaction and expired snapshots use full history replay. With
@@ -222,7 +225,7 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Single-input cold replay may shorten older history to fit. `0` disables this guard, not the separate history-step byte limit. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, including each priming input, independently of the byte guard; 1–63000. |
 | `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `480000` | Estimated context safety budget derived from a 512K model window; 1–512000. Includes an output reserve. This is not a provider limit or a retention guarantee. |
-| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay, including splitting oversized text, tool results and tool arguments. The default is one trimmed input. |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay, including splitting oversized text, tool results, tool arguments, system instructions and tool schemas. The default is one trimmed input. When it is on, a warm or restored continuation that exceeds one input step is replayed from scratch instead of failing that step limit. |
 | `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Additional UTF-8 byte cap for each input in a chunked replay plan (including the final input); 1–190000. |
 | `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Maximum inputs in a chunked replay plan, including the final request; 1–64. If planning exceeds this count, Meridian tries single-input cold trim. |
 

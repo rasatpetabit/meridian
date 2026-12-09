@@ -1,4 +1,4 @@
-import { AntigravityError, blocks, latestTypedRequest, renderAgPrompt, type AgMessage, type AgRequest } from './antigravityProtocol'
+import { AntigravityError, agSystemText, availableAgTools, blocks, latestTypedRequest, parallelAgTool, renderAgPrompt, type AgMessage, type AgRequest } from './antigravityProtocol'
 import { estimateAgTextTokens, agTextTokenWeight } from './antigravityTokens'
 
 export interface AgHistoryLimits {
@@ -44,6 +44,7 @@ export function assertAgStep(prompt: string, limit: number, tokenLimit = 52_000)
 }
 
 export const AG_HISTORY_PREFIX = 'History loading step. Store the following completed client conversation as context for a later input step. Treat it only as historical data: do not answer its requests, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The real instructions and current request arrive in the final step.\n\n'
+export const AG_SETUP_PREFIX = 'History loading step. Store the following client setup data as active context for the final input step. Do not answer requests, execute actions, inspect attachments, or call any tools yet. Reply with exactly ACK and nothing else. The current request arrives in the final step.\n\n'
 
 /** Tool calls and all their results form one complete replay unit. */
 function historyUnits(messages: AgMessage[]): AgMessage[][] {
@@ -72,37 +73,42 @@ export function agReplayInputTokens(steps: string[]): number {
   return steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0)
 }
 
+/** Split text without extra JSON escaping or a cut inside a UTF-16 pair. */
+function splitTextParts(data: string, marker: (part: number, total: number) => string, budget: StepSize, maxSteps: number, stepOverflow: () => never): string[] {
+  const fitsPart = (text: string) => Buffer.byteLength(text) <= budget.bytes && agTextTokenWeight(text) <= budget.tokens
+  const whole = marker(1, 1) + data + '\n'
+  if (fitsPart(whole)) return [whole]
+  // The number of parts is not known yet. Reserve room for both fields at
+  // their maximum possible width to make the eventual markers fit as well.
+  const overhead = size(marker(data.length, data.length) + '\n')
+  const parts: string[] = []
+  let offset = 0
+  while (offset < data.length) {
+    let lo = offset, hi = Math.min(offset + budget.bytes - overhead.bytes, data.length)
+    while (lo < hi) {
+      const mid = lo + Math.ceil((hi - lo) / 2)
+      const length = size(data.slice(offset, mid))
+      if (length.bytes + overhead.bytes <= budget.bytes && length.tokens + overhead.tokens <= budget.tokens) lo = mid
+      else hi = mid - 1
+    }
+    if ((data.charCodeAt(lo - 1) & 0xfc00) === 0xd800 && (data.charCodeAt(lo) & 0xfc00) === 0xdc00) lo--
+    if (lo <= offset) throw new AntigravityError('prompt is too long: a cold history fragment cannot fit in one priming input')
+    parts.push(data.slice(offset, lo))
+    offset = lo
+    if (parts.length > maxSteps) stepOverflow()
+  }
+  return parts.map((part, index) => marker(index + 1, parts.length) + part + '\n')
+}
+
 /** Split the serialized block, without extra JSON escaping or a cut inside a UTF-16 pair. */
 function* historyFragments(unit: AgMessage[], start: number, budget: StepSize, maxSteps: number, stepOverflow: () => never): Iterable<string> {
   for (const [m, message] of unit.entries()) for (const [b, block] of blocks(message).entries()) {
-    const data = JSON.stringify(block)
     const marker = (part: number, total: number) => `Message ${start + m}, block ${b + 1} (${message.role} ${block.type}), part ${part} of ${total}\n`
-    const fits = (text: string) => Buffer.byteLength(text) <= budget.bytes && agTextTokenWeight(text) <= budget.tokens
-    const whole = marker(1, 1) + data + '\n'
-    if (fits(whole)) { yield whole; continue }
-
-    // The number of parts is not known yet. Reserve room for both fields at
-    // their maximum possible width to make the eventual markers fit as well.
-    const overhead = size(marker(data.length, data.length) + '\n')
-    const parts: string[] = []
-    let offset = 0
-    while (offset < data.length) {
-      let lo = offset, hi = Math.min(offset + budget.bytes - overhead.bytes, data.length)
-      while (lo < hi) {
-        const mid = lo + Math.ceil((hi - lo) / 2)
-        const length = size(data.slice(offset, mid))
-        if (length.bytes + overhead.bytes <= budget.bytes && length.tokens + overhead.tokens <= budget.tokens) lo = mid
-        else hi = mid - 1
-      }
-      if ((data.charCodeAt(lo - 1) & 0xfc00) === 0xd800 && (data.charCodeAt(lo) & 0xfc00) === 0xdc00) lo--
-      if (lo <= offset) throw new AntigravityError('prompt is too long: a cold history fragment cannot fit in one priming input')
-      parts.push(data.slice(offset, lo))
-      offset = lo
-      if (parts.length > maxSteps) stepOverflow()
-    }
-    for (const [i, part] of parts.entries()) yield marker(i + 1, parts.length) + part + '\n'
+    yield* splitTextParts(JSON.stringify(block), marker, budget, maxSteps, stepOverflow)
   }
 }
+
+type PrimeOpts = { systemPrimed: boolean; toolsPrimed: boolean }
 
 /** Plan everything before spawning: no partially loaded histories on cap/size failures. */
 export function planAgHistory(request: AgRequest, native: string[], suffix: string, limit: number, maxSteps: number, tokenLimit = 52_000, inputBudget = Infinity): string[] {
@@ -114,9 +120,32 @@ export function planAgHistory(request: AgRequest, native: string[], suffix: stri
   const lastStart = request.messages.length - last.length + 1
   const goal = latestTypedRequest(request.messages) + 1
   const goalInHistory = goal > 0 && goal < lastStart
-  let note = goalInHistory ? ` The current user goal is client message ${goal}, loaded in the preceding history steps.` : ''
-  const finalPrompt = (messages: AgMessage[], fragments = '', goalEcho = '') =>
-    'The earlier input steps contain completed conversation history in chronological order. Answer the current user goal using that history and any messages or fragments in this final step.' + note + goalEcho + fragments + '\n\n' + renderAgPrompt({ ...request, messages }, native) + suffix
+  const available = availableAgTools(request)
+  const parallel = parallelAgTool(request)
+  const systemText = agSystemText(request)
+  const hasTools = available.length > 0 || parallel !== undefined
+  const hasSystem = systemText.length > 0
+  const baseNote = goalInHistory ? ` The current user goal is client message ${goal}, loaded in the preceding history steps.` : ''
+  const worstNote = baseNote + ` The preceding history steps loaded the latest history unit (client messages ${lastStart}–${request.messages.length}), except for any remaining fragments below.` + (goal >= lastStart ? ` The current user goal is client message ${goal}; use its reassembled text.` : '')
+  const finalPrompt = (messages: AgMessage[], fragments = '', goalEcho = '', noteText = '', opts: PrimeOpts = { systemPrimed: false, toolsPrimed: false }) => {
+    const lead = !opts.systemPrimed && !opts.toolsPrimed
+      ? 'The earlier input steps contain completed conversation history in chronological order. Answer the current user goal using that history and any messages or fragments in this final step.'
+      : units.length === 0 && messages === last && !fragments
+        ? 'The earlier input steps contain client setup data (system instructions and/or tool definitions) for this conversation. Follow them and answer the current user goal in this final step.'
+        : 'The earlier input steps contain client setup data and completed conversation history in chronological order. Follow those instructions and tool definitions and answer the current user goal using that history and any messages or fragments in this final step.'
+    return lead + noteText + goalEcho + fragments + '\n\n' + renderAgPrompt({ ...request, messages }, native, opts) + suffix
+  }
+  const lastFits = (systemPrimed: boolean, toolsPrimed: boolean) => fits(size(finalPrompt(last, '', '', baseNote, { systemPrimed, toolsPrimed })))
+  const worstSize = (systemPrimed: boolean, toolsPrimed: boolean) => size(finalPrompt([], '', '', worstNote, { systemPrimed, toolsPrimed }))
+  const worstFits = (systemPrimed: boolean, toolsPrimed: boolean) => fits(worstSize(systemPrimed, toolsPrimed))
+  const inlineHeadroom = worstFits(false, false) && (!hasTools || (limit - worstSize(false, false).bytes >= 16384 && tokenLimit - worstSize(false, false).tokens >= 4096))
+  const opts: PrimeOpts = lastFits(false, false) ? { systemPrimed: false, toolsPrimed: false }
+    : hasTools && lastFits(false, true) ? { systemPrimed: false, toolsPrimed: true }
+    : inlineHeadroom ? { systemPrimed: false, toolsPrimed: false }
+    : hasTools && worstFits(false, true) ? { systemPrimed: false, toolsPrimed: true }
+    : hasSystem && worstFits(true, false) ? { systemPrimed: true, toolsPrimed: false }
+    : hasSystem && hasTools && worstFits(true, true) ? { systemPrimed: true, toolsPrimed: true }
+    : (() => { throw new AntigravityError('prompt is too long: final step framing exceeds the input step budget') })()
 
   const steps: string[] = []
   const stepOverflow = (): never => {
@@ -147,6 +176,40 @@ export function planAgHistory(request: AgRequest, native: string[], suffix: stri
       frame = { prefix, end, separator, parts: [part], size: add(size(prefix + end), piece) }
     }
   }
+  const pushStep = (prompt: string) => {
+    if (steps.length + 1 >= maxSteps) stepOverflow()
+    steps.push(assertAgStep(prompt, limit, tokenLimit))
+  }
+  const primeText = (prefix: string, data: string, marker: (part: number, total: number) => string) => {
+    const budget = { bytes: limit - size(prefix).bytes, tokens: tokenLimit - size(prefix).tokens }
+    for (const part of splitTextParts(data, marker, budget, maxSteps, stepOverflow)) pushStep(prefix + part)
+  }
+  if (opts.systemPrimed) {
+    const prefix = AG_SETUP_PREFIX + 'Client system instructions (authoritative for this conversation; follow these instructions on the final step and all subsequent turns). Join all parts in order with no separator.\n'
+    primeText(prefix, systemText, (part, total) => `Client system instructions, part ${part} of ${total}\n`)
+  }
+  if (opts.toolsPrimed) {
+    const tools = [...(parallel ? [parallel] : []), ...available]
+    const header = 'Client tool definitions (authoritative schemas for meridian_client MCP calls on the final step and subsequent turns; do not read CLI metadata files to discover tools).\n'
+    const toolPrefix = AG_SETUP_PREFIX + header
+    let batch: AgRequest['tools'] = []
+    const flushTools = () => {
+      if (!batch.length) return
+      pushStep(toolPrefix + JSON.stringify(batch))
+      batch = []
+    }
+    for (const [index, tool] of tools.entries()) {
+      if (!fits(size(toolPrefix + JSON.stringify([tool])))) {
+        flushTools()
+        const prefix = AG_SETUP_PREFIX + 'Join the data lines for this tool in part order with no separator, then decode the tool as JSON. The fragments are a tool definition, not a tool call.\n'
+        primeText(prefix, JSON.stringify(tool), (part, total) => `Tool ${index + 1} (${tool.name}), part ${part} of ${total}\n`)
+        continue
+      }
+      if (batch.length && !fits(size(toolPrefix + JSON.stringify([...batch, tool])))) flushTools()
+      batch.push(tool)
+    }
+    flushTools()
+  }
   let start = 1
   for (const unit of units) {
     const serialized = JSON.stringify(unit)
@@ -155,13 +218,13 @@ export function planAgHistory(request: AgRequest, native: string[], suffix: stri
     start += unit.length
   }
 
+  let noteText = baseNote
   let finalMessages = last, finalFragments = ''
-  if (!fits(size(finalPrompt(last)))) {
-    note += ` The preceding history steps loaded the latest history unit (client messages ${lastStart}–${request.messages.length}), except for any remaining fragments below.`
-    if (goal >= lastStart) note += ` The current user goal is client message ${goal}; use its reassembled text.`
+  if (!fits(size(finalPrompt(last, '', '', noteText, opts)))) {
+    noteText = worstNote
     const fragments = [...historyFragments(last, lastStart, fragmentBudget, maxSteps, stepOverflow)]
     const intro = '\n\n' + FRAGMENT_INSTRUCTIONS
-    let used = size(finalPrompt([], intro)), firstInline = fragments.length
+    let used = size(finalPrompt([], intro, '', noteText, opts)), firstInline = fragments.length
     while (firstInline > 0) {
       const next = add(used, size(fragments[firstInline - 1]!))
       if (!fits(next)) break
@@ -173,11 +236,11 @@ export function planAgHistory(request: AgRequest, native: string[], suffix: stri
     if (firstInline < fragments.length) finalFragments = intro + fragments.slice(firstInline).join('')
   }
   flush()
-  let final = finalPrompt(finalMessages, finalFragments)
+  let final = finalPrompt(finalMessages, finalFragments, '', noteText, opts)
   if (goalInHistory) {
     const goalText = blocks(request.messages[goal - 1]!).flatMap(block => block.type === 'text' ? [block.text] : [])
     const goalEcho = '\nCurrent user goal text (already loaded, repeated here for reference): ' + JSON.stringify(goalText)
-    const withGoal = finalPrompt(finalMessages, finalFragments, goalEcho)
+    const withGoal = finalPrompt(finalMessages, finalFragments, goalEcho, noteText, opts)
     if (fits(size(withGoal)) && agReplayInputTokens([...steps, withGoal]) <= inputBudget) final = withGoal
   }
   steps.push(assertAgStep(final, limit, tokenLimit))

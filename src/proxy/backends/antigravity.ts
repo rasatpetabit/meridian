@@ -15,7 +15,7 @@ import { buildRuntime } from "../buildRuntime"
 import { hasValidApiKey } from "../auth"
 import { headerSettingsResponse, healthHostname } from "../../headerSettings"
 import { AntigravityRuntime, type AntigravityRun } from "./antigravityRuntime"
-import { AntigravityError, forcedAgTool, toolChoiceInstruction, blocks, contractKey, historyKey, sameAgExecutionContract, parseAgRequestWithMeta, resolveAgRequest, type AgBlock, type AgResult, type AgRequest } from "./antigravityProtocol"
+import { AntigravityError, forcedAgTool, blocks, contractKey, historyKey, sameAgExecutionContract, parseAgRequestWithMeta, resolveAgRequest, type AgBlock, type AgResult, type AgRequest } from "./antigravityProtocol"
 
 function droppedToolHeaders(names: string[]): Record<string, string> {
   if (!names.length) return {}
@@ -104,7 +104,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
       }
       const followup = suffix.map(message => ({ ...message, content: blocks(message).filter(b => b.type === "text" || b.type === "image" || b.type === "document" || b.type === "audio" || b.type === "video") })).filter(message => message.content.length > 0)
       if (JSON.stringify(run.request.tool_choice) !== JSON.stringify(body.tool_choice)) {
-        followup.push({ role: "user", content: [{ type: "text", text: toolChoiceInstruction(body) }] })
+        followup.push({ role: "user", content: [{ type: "text", text: run.toolChoiceUpdateInstruction(body) }] })
       }
       run.request.tool_choice = body.tool_choice
       run.busy = true

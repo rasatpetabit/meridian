@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { z } from "zod"
 
 export class AntigravityError extends Error {
@@ -408,16 +409,46 @@ export function parallelAgTool(request: AgRequest): AgRequest["tools"][number] |
 export function forcedAgTool(request: AgRequest): boolean {
   return request.tool_choice?.type === "any" || request.tool_choice?.type === "tool"
 }
-export function toolChoiceInstruction(request: AgRequest): string {
+export function agSystemText(request: AgRequest): string {
+  return typeof request.system === "string" ? request.system : request.system?.map(b => b.text).join("\n") ?? ""
+}
+export function agToolDigest(tool: AgRequest["tools"][number]): string {
+  return createHash("sha256").update(stable(tool)).digest("hex")
+}
+export function toolChoiceInstruction(request: AgRequest, options?: { toolsPrimed?: boolean; omitTools?: ReadonlyMap<string, string> }): string {
   const instruction = request.tool_choice?.type === "tool" ? `For this response you must call the client tool ${request.tool_choice.name}. Do not answer with prose.`
     : request.tool_choice?.type === "any" ? "For this response you must call a client tool. Do not answer with prose."
     : request.tool_choice?.type === "none" ? "For this response do not call client tools. Answer the user."
     : "Choose whether to call a client tool or answer the user."
-  return instruction + (parallelAgTool(request) ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallelAgTool(request)!.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallelAgTool(request)) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(availableAgTools(request))
+  const available = availableAgTools(request)
+  const parallel = parallelAgTool(request)
+  if (!options?.toolsPrimed && !options?.omitTools) {
+    return instruction + (parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n` + JSON.stringify(parallel) : "") + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(available)
+  }
+  if (options.toolsPrimed) {
+    const primedParallel = parallel ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client. Its exact schema was loaded in the preceding history steps.` : ""
+    const primedTools = available.length
+      ? "\nThe complete client tool definitions for this response were loaded in the preceding history steps. Use those exact schemas; do not read CLI metadata files to discover tools."
+      : "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n[]"
+    return instruction + primedParallel + primedTools
+  }
+  const missingTools = available.filter(tool => options.omitTools!.get(tool.name) !== agToolDigest(tool))
+  const parallelNeedsSchema = parallel !== undefined && options.omitTools!.get(parallel.name) !== agToolDigest(parallel)
+  const parallelText = parallel
+    ? `\nFor independent parallel client actions, call the meridian_client MCP tool ${parallel.name} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.` + (parallelNeedsSchema ? `\n${JSON.stringify(parallel)}` : " Its exact schema was already provided earlier in this conversation.")
+    : ""
+  if (!available.length) return instruction + parallelText
+  if (!missingTools.length) return instruction + parallelText + "\nUse the exact client tool definitions already provided earlier in this conversation; do not read CLI metadata files to discover tools."
+  if (missingTools.length === available.length) return instruction + parallelText + "\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(available)
+  return instruction + parallelText + "\nAdditional or updated client tool definitions for this response follow (continue using the unchanged definitions already provided earlier in this conversation). Use these exact schemas; do not read CLI metadata files to discover tools.\n" + JSON.stringify(missingTools)
 }
-interface AgPromptOptions {
+export interface AgPromptOptions {
   omitted?: boolean
   continuation?: boolean
+  systemPrimed?: boolean
+  toolsPrimed?: boolean
+  omitSystem?: boolean
+  omitTools?: ReadonlyMap<string, string>
 }
 
 export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], options: AgPromptOptions = {}): string {
@@ -432,10 +463,12 @@ export function renderAgPrompt(request: AgRequest, nativeTools: string[] = [], o
     "A result too large for MCP arrives as meridian_client_result_file instead (with its bytes and lines): that exact path is a Meridian attachment. Read the entire file with view_file (read_file in agy 1.5), continuing until you have seen every line. If meridian_client_result_file_encoding is json, decode the file as a JSON block array. Otherwise use the exact file text. A meridian_client_followup_file holds followup JSON the same way.",
     "If an MCP result includes meridian_client_followup, it contains new user instructions received while the tool ran. Follow those instructions before choosing the next action; they are separate from the tool output.",
     request.max_tokens ? `The client requests at most ${request.max_tokens} output tokens. Keep the answer within that budget.` : "",
-    toolChoiceInstruction(request),
+    toolChoiceInstruction(request, { toolsPrimed: options.toolsPrimed, omitTools: options.omitTools }),
     request.output_config?.format ? "Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n" + JSON.stringify(request.output_config.format.schema) : "",
     "Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.",
-    "Client system instructions:\n" + (typeof request.system === "string" ? request.system : request.system?.map(b => b.text).join("\n") ?? ""),
+    options.systemPrimed ? "Client system instructions: follow the complete client system instructions loaded in the preceding history steps."
+      : options.omitSystem ? "Client system instructions: continue following the client system instructions already provided earlier in this conversation."
+      : "Client system instructions:\n" + agSystemText(request),
     omitted ? AG_OMIT_NOTE : "",
     "Client conversation:\n" + JSON.stringify(request.messages),
   ].filter(Boolean).join("\n\n")

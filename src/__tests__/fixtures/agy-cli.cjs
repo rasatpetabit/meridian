@@ -3,6 +3,8 @@
 const { spawnSync } = require('node:child_process')
 const { readFileSync, appendFileSync } = require('node:fs')
 const args = process.argv.slice(2)
+const conversationFlag = args.indexOf('--conversation')
+const fixtureConversation = conversationFlag >= 0 ? args[conversationFlag + 1] : '22222222-2222-4222-8222-222222222222'
 let contextFrameIndex
 const emit = value => {
   if (contextFrameIndex !== undefined && value.step_update) {
@@ -22,7 +24,7 @@ async function main(inputPrompt) {
     if (process.env.AGY_FIXTURE_CONTEXT_PRIMING !== 'no-marker') {
       emit({ event: 'step_update', step_update: { step_type: 'user_input', step_index: contextFrameIndex } })
     }
-    appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, prompt }) + '\n')
+    appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, prompt, conversationId: fixtureConversation }) + '\n')
     if (prompt.startsWith('History loading step.')) {
       const result = spawnSync(process.execPath, ['policy.cjs'], {
         input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', args: { ServerName: 'meridian_client', ToolName: 'lookup' } } }),
@@ -89,7 +91,7 @@ async function main(inputPrompt) {
     }
   }
   if (prompt.includes('EFFORT_PROBE') && args[args.indexOf('--effort') + 1] !== 'high') throw new Error('Native effort flag missing')
-  emit({ event: 'init' })
+  emit({ event: 'init', ...(process.env.AGY_FIXTURE_CONTEXT_LOG ? { conversation_id: fixtureConversation } : {}) })
   if (prompt.includes('RATE_LIMIT')) return emit({event:'result',result:{status:'ERROR',error:'Quota exhausted; retry in 45 seconds'}})
   if (prompt.includes('HANG')) { setInterval(() => {}, 1000); return }
   if (prompt.includes('MALFORMED')) { console.log('not JSON'); return }
@@ -199,6 +201,41 @@ async function main(inputPrompt) {
     emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: JSON.stringify(results) } })
     return emit({ event: 'result', result: { status: 'SUCCESS' } })
   }
+  const occupancy = prompt.match(/OCCUPANCY_REPORT(?::(\d+):(\d+):(\d+))?(?::cache=(\d+))?/)
+  if (occupancy || prompt.includes('OCCUPANCY_LOWER') || prompt.includes('OCCUPANCY_ZERO_INPUT')) {
+    if (occupancy) {
+      const steps = Number(occupancy[1] || 10), input = Number(occupancy[2] || 340000), output = Number(occupancy[3] || 15000), cache = Number(occupancy[4] || 0)
+      for (let i = 0; i < steps; i++) {
+        const usage = { output_tokens: output }
+        if (!prompt.includes('OCCUPANCY_OMIT_INPUT')) usage.input_tokens = input
+        if (cache) usage.cache_read_tokens = cache
+        emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage } })
+      }
+    }
+    if (prompt.includes('OCCUPANCY_LOWER')) emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 1, output_tokens: 1 } } })
+    if (prompt.includes('OCCUPANCY_ZERO_INPUT')) emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { output_tokens: 50 } } })
+    emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', text_delta: 'OCCUPANCY_DONE' } })
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  if (prompt.includes('OCCUPANCY_TOOL')) {
+    const spec = prompt.match(/OCCUPANCY_TOOL:(\d+):(\d+):(\d+)/)
+    const steps = Number(spec?.[1] || 10), input = Number(spec?.[2] || 340000), output = Number(spec?.[3] || 15000)
+    for (let i = 0; i < steps; i++) emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: input, output_tokens: output } } })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    const listed = await rpc('tools/list')
+    const result = await rpc('tools/call', { name: listed.tools[0].name, arguments: { key: 'occupancy' } })
+    emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: mcpValue(result) } })
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
+  if (prompt.includes('CALL_EXCLUDED')) {
+    const name = prompt.match(/CALL_EXCLUDED:([A-Za-z0-9_-]+)/)?.[1] || 'lookup'
+    let rejected = false
+    try { await rpc('tools/call', { name, arguments: { key: 'nope' } }) }
+    catch (error) { rejected = /Unknown client tool|excluded/.test(String(error)) }
+    if (!rejected) throw new Error('Excluded tool was dispatched')
+    emit({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'EXCLUDED_REJECTED' } })
+    return emit({ event: 'result', result: { status: 'SUCCESS' } })
+  }
   if (prompt.includes('MULTISTEP_USAGE')) {
     for (const [input_tokens, cache_read_tokens, output_tokens] of [[1000, 50000, 100], [2000, 51000, 200]]) {
       emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens, cache_read_tokens, output_tokens } } })
@@ -247,6 +284,9 @@ function mcpValue(result) {
   const limit = Number(process.env.AGY_FIXTURE_MCP_INLINE_LIMIT || 0)
   if (limit && Buffer.byteLength(text) > limit) return 'SPILLED'
   const envelope = JSON.parse(text)
+  if (envelope.meridian_client_followup && process.env.AGY_FIXTURE_CONTEXT_LOG) {
+    appendFileSync(process.env.AGY_FIXTURE_CONTEXT_LOG, JSON.stringify({ pid: process.pid, followup: true, prompt: JSON.stringify(envelope.meridian_client_followup), conversationId: fixtureConversation }) + '\n')
+  }
   if (envelope.meridian_client_result_file) {
     const path = envelope.meridian_client_result_file
     for (const toolCall of [{ name: 'view_file', args: { AbsolutePath: path } }, { name: 'read_file', args: { Path: path } }]) {

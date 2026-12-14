@@ -15,8 +15,8 @@ import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
-import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, blocks, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, agToolDigest, renderAgPrompt, toolChoiceInstruction, contractKey, exactHistoryKey, historyKey, stable, type AgBlock, type AgPromptOptions, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
-import { agHistoryLimits, agReplayInputTokens, assertAgStep, planAgHistory } from "./antigravityHistory"
+import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, blocks, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, agSystemText, agToolDigest, renderAgPrompt, toolChoiceInstruction, contractKey, exactHistoryKey, historyKey, continuationHistoryKey, stable, type AgBlock, type AgPromptOptions, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
+import { AgInputLimitError, agHistoryLimits, agReplayInputTokens, assertAgStep, planAgHistory } from "./antigravityHistory"
 import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { renderAgColdTrim } from "./antigravityColdTrim"
 
@@ -263,7 +263,7 @@ export class AntigravityRun {
     return Math.max(this.writtenTokens + this.outputTokens, this.reportedOccupancy + this.writtenSinceReport) + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
   }
   private checkContext(prompt: string, output?: number): void {
-    if (!this.contextFits(estimateAgTextTokens(prompt), output)) throw new AntigravityError("prompt is too long: new input exceeds the estimated Antigravity context budget")
+    if (!this.contextFits(estimateAgTextTokens(prompt), output)) throw new AgInputLimitError("prompt is too long: new input exceeds the estimated Antigravity context budget")
   }
   fitsContinuation(request: AgRequest): boolean {
     const delta = { ...request, messages: request.messages.slice(this.history.length) }
@@ -401,7 +401,7 @@ export class AntigravityRun {
             if (step.text_delta.trim()) this.replayFinalText = true
             this.queue.push({ kind: "text", text: step.text_delta })
           }
-          if (step?.state === "DONE" && step.usage) this.queue.push({ kind: "usage", input: step.usage.input_tokens ?? 0, output: step.usage.output_tokens ?? 0, cache: step.usage.cache_read_tokens ?? 0 })
+          if (step?.state === "DONE" && step.usage) this.queue.push({ kind: "usage", input: step.usage.input_tokens, output: step.usage.output_tokens ?? 0, cache: step.usage.cache_read_tokens })
           if (event.event === "result" && event.result) {
             this.terminal = true
             if (event.result.status !== "SUCCESS" || event.result.error || event.result.denied_actions?.length) {
@@ -511,9 +511,13 @@ export class AntigravityRun {
   }
   get active(): boolean { return !this.idle && !this.stopped }
   get reclaimable(): boolean { return !this.busy && (this.delivered.length > 0 || this.idle) && !this.stopped }
+  matchesHistory(messages: AgMessage[]): boolean {
+    const key = this.runtime.options.allowNativeBrowser || this.runtime.options.allowNativeSubagents ? historyKey : continuationHistoryKey
+    return key(this.history) === key(messages)
+  }
   matches(request: AgRequest): boolean {
     return this.reusable && this.toolCalls < 128 && this.idle && !this.stopped && !this.busy && request.messages.length > this.history.length &&
-      this.contract === contractKey(request) && historyKey(this.history) === historyKey(request.messages.slice(0, this.history.length)) &&
+      this.contract === contractKey(request) && this.matchesHistory(request.messages.slice(0, this.history.length)) &&
       request.messages.slice(this.history.length).every(message => message.role === "user")
   }
   rememberCompleted(): void { this.completedSnapshot = true }

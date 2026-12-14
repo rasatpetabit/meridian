@@ -15,7 +15,8 @@ import { buildRuntime } from "../buildRuntime"
 import { hasValidApiKey } from "../auth"
 import { headerSettingsResponse, healthHostname } from "../../headerSettings"
 import { AntigravityRuntime, type AntigravityRun } from "./antigravityRuntime"
-import { AntigravityError, forcedAgTool, blocks, contractKey, historyKey, sameAgExecutionContract, parseAgRequestWithMeta, resolveAgRequest, type AgBlock, type AgResult, type AgRequest } from "./antigravityProtocol"
+import { AgInputLimitError } from "./antigravityHistory"
+import { AntigravityError, forcedAgTool, blocks, contractKey, sameAgExecutionContract, parseAgRequestWithMeta, resolveAgRequest, type AgBlock, type AgResult, type AgRequest } from "./antigravityProtocol"
 
 function droppedToolHeaders(names: string[]): Record<string, string> {
   if (!names.length) return {}
@@ -90,7 +91,7 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
     if (owners.length) {
       const run = owners[0]!
       if (run.busy) throw new AntigravityError("Antigravity turn already has an active response", 409)
-      if (results.length !== run.delivered.length || results.some(result => !run.delivered.some(call => call.id === result.tool_use_id)) || owners.some(owner => owner !== run) || historyKey(run.history) !== historyKey(body.messages.slice(0, suffixStart))) {
+      if (results.length !== run.delivered.length || results.some(result => !run.delivered.some(call => call.id === result.tool_use_id)) || owners.some(owner => owner !== run) || !run.matchesHistory(body.messages.slice(0, suffixStart))) {
         if (owners.some(owner => owner !== run) || !sameAgExecutionContract(run.request, body) || runtime.options.allowNativeBrowser || runtime.options.allowNativeSubagents) {
           throw new AntigravityError("Pending Antigravity tool continuation changed its delivered history or tool batch", 409)
         }
@@ -111,6 +112,9 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
       run.history = body.messages
       try { await run.accept(results, followup) }
       catch (error) {
+        if (error instanceof AgInputLimitError && runtime.historyLimits.chunked && !body.output_config?.format && !runtime.options.allowNativeBrowser && !runtime.options.allowNativeSubagents) {
+          return recoverResults(body, signal, continuationResults, run, "history-replay")
+        }
         run.busy = false
         run.abort(error instanceof Error ? error : new Error(String(error)))
         throw error
@@ -188,11 +192,13 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
           const event = await run.queue.next()
           if (event.kind === "error") throw event.error
           if (event.kind === "usage") {
-            usage.input_tokens = event.input
-            usage.cache_read_input_tokens = event.cache
+            if (event.input !== undefined || event.cache !== undefined) {
+              usage.input_tokens = event.input ?? 0
+              usage.cache_read_input_tokens = event.cache ?? 0
+            }
             usage.output_tokens += event.output
-            totalInput += event.input
-            totalCacheRead += event.cache
+            totalInput += event.input ?? 0
+            totalCacheRead += event.cache ?? 0
             continue
           }
           if (event.kind === "text") {

@@ -217,7 +217,7 @@ async function main(inputPrompt) {
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', text_delta: 'OCCUPANCY_DONE' } })
     return emit({ event: 'result', result: { status: 'SUCCESS' } })
   }
-  if (prompt.includes('OCCUPANCY_TOOL')) {
+  if (prompt.includes('OCCUPANCY_TOOL') && !prompt.includes('"type":"tool_result"')) {
     const spec = prompt.match(/OCCUPANCY_TOOL:(\d+):(\d+):(\d+)/)
     const steps = Number(spec?.[1] || 10), input = Number(spec?.[2] || 340000), output = Number(spec?.[3] || 15000)
     for (let i = 0; i < steps; i++) emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: input, output_tokens: output } } })
@@ -247,7 +247,7 @@ async function main(inputPrompt) {
   const lastContent = history.at(-1)?.content
   const replayedResults = Array.isArray(lastContent) ? lastContent.filter(b => b.type === 'tool_result') : []
   let answer = replayedResults.length ? replayedResults.map(b => (b.is_error ? 'FAILED:' : '') + b.content).join('|') : 'READY'
-  if (!replayedResults.length && tools.length && !prompt.includes("SKIP_TOOLS")) {
+  if (!replayedResults.length && tools.length && !prompt.includes("SKIP_TOOLS") && !prompt.includes('latest history unit (client messages')) {
     emit({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 5 } } })
     const calls = Array.from({ length: prompt.includes('PARALLEL2') ? 2 : 1 }, (_, n) => rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } }))
     if (prompt.includes('RPC_RETRY')) calls.push(rpc('tools/call', {name:tools[0].name,arguments:{key:'probe0'}},2))

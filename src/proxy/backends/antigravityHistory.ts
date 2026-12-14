@@ -35,11 +35,13 @@ export function agHistoryLimits(env: Record<string, string | undefined> = proces
   }
 }
 
+export class AgInputLimitError extends AntigravityError {}
+
 export function assertAgStep(prompt: string, limit: number, tokenLimit = 52_000): string {
   const bytes = Buffer.byteLength(prompt)
-  if (limit && bytes > limit) throw new AntigravityError(`prompt is too long: new input step is ${bytes} bytes > ${limit}; split the latest message or tool batch`)
+  if (limit && bytes > limit) throw new AgInputLimitError(`prompt is too long: new input step is ${bytes} bytes > ${limit}; split the latest message or tool batch`)
   const tokens = estimateAgTextTokens(prompt)
-  if (tokens > tokenLimit) throw new AntigravityError(`prompt is too long: new input step is estimated at ${tokens} tokens > ${tokenLimit}; split the latest message or tool batch`)
+  if (tokens > tokenLimit) throw new AgInputLimitError(`prompt is too long: new input step is estimated at ${tokens} tokens > ${tokenLimit}; split the latest message or tool batch`)
   return prompt
 }
 

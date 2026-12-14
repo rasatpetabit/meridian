@@ -147,6 +147,31 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
     expect(runtime.runs.has(old.id)).toBe(true)
   })
 
+  for (const edit of ["reminder", "result", "native"] as const) it(`distinguishes a removed folded reminder from a ${edit} prefix change`, async () => {
+    const { send, runtime } = fixture(edit === "native")
+    const history = (content: string) => [
+      { role: "user", content: "Check a receipt" },
+      { role: "assistant", content: [{ type: "tool_use", id: "prior", name: "lookup", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "prior", content }] },
+      { role: "user", content: "Run another lookup" },
+    ]
+    const initial = { model: "fixture-model", tools: [tool], messages: history("prior receipt<system-reminder>temporary context</system-reminder>") }
+    const first = await send(initial)
+    expect(first.status).toBe(200)
+    const reply = await first.json() as { content: Array<{ type: string; id: string }> }
+    const owner = runtime.toolOwners.get(reply.content[0]!.id)!
+    const response = await send({ ...initial, messages: [
+      ...history(edit === "result" ? "edited receipt" : "prior receipt"),
+      { role: "assistant", content: reply.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: reply.content[0]!.id, content: "latest receipt" }] },
+    ] })
+    expect(response.status).toBe(edit === "native" ? 409 : 200)
+    if (edit === "native") return
+    expect(await response.text()).toContain("latest receipt")
+    expect(runtime.requests[0]?.continuation).toBe(edit === "result" ? "history-replay" : "tool-result")
+    expect(runtime.runs.has(owner.id)).toBe(edit === "reminder")
+  })
+
   it("waits for join and claims even the removed IDs of the old delivered batch", async () => {
     const { send, runtime } = fixture()
     const initial = { model: "fixture-model", messages: [{ role: "user", content: "PARALLEL2" }], tools: [tool] }

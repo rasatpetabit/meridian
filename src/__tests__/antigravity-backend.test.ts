@@ -42,6 +42,28 @@ describe("Antigravity per-response usage", () => {
       expect(runtime.requests[0]).toMatchObject({ inputTokens: 3000, cacheReadTokens: 101000, outputTokens: 300 })
     })
 
+    it(`keeps the latest input pair across output-only steps (stream=${stream})`, async () => {
+      const { send, runtime } = fixture()
+      const response = await send({ ...initial("OCCUPANCY_REPORT:1:5808:815:cache=331000 OCCUPANCY_ZERO_INPUT"), stream })
+      expect(response.status).toBe(200)
+      const usage = stream
+        ? sseData(await response.text()).find(event => event.type === "message_delta")?.usage
+        : (await decode(response)).usage
+      expect(usage).toMatchObject({ input_tokens: 5808, cache_read_input_tokens: 331000, output_tokens: 865 })
+      expect(runtime.requests[0]).toMatchObject({ inputTokens: 5808, cacheReadTokens: 331000, outputTokens: 865 })
+    })
+
+    it(`reports a later explicit uncached input instead of the earlier cache hit (stream=${stream})`, async () => {
+      const { send, runtime } = fixture()
+      const response = await send({ ...initial("OCCUPANCY_REPORT:1:5808:815:cache=331000 OCCUPANCY_LOWER"), stream })
+      expect(response.status).toBe(200)
+      const usage = stream
+        ? sseData(await response.text()).find(event => event.type === "message_delta")?.usage
+        : (await decode(response)).usage
+      expect(usage).toMatchObject({ input_tokens: 1, cache_read_input_tokens: 0, output_tokens: 816 })
+      expect(runtime.requests[0]).toMatchObject({ inputTokens: 5809, cacheReadTokens: 331000, outputTokens: 816 })
+    })
+
     it(`translates the usage for Chat Completions and Responses (stream=${stream})`, async () => {
       const { server } = fixture()
       const send = async (path: string, body: object) => {

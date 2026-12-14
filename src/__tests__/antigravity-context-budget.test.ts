@@ -156,6 +156,20 @@ describe("Antigravity context budgeting", () => {
     expect(unpack(frames[6]!.prompt)).toEqual([{ role: "user", content: [{ type: "text", text: "SKIP_TOOLS tiny continuation" }] }])
   })
 
+  it("keeps an end-turn continuation warm when a folded Pi reminder disappears", async () => {
+    const { send, steps } = await fixture()
+    const original = "SKIP_TOOLS original goal"
+    const initial = text("<system-reminder>temporary bootstrap</system-reminder>" + original)
+    expect((await send([initial])).status).toBe(200)
+    const next = text("SKIP_TOOLS next goal<system-reminder>new steering</system-reminder>")
+    expect((await send([text(original), assistant("READY"), next])).status).toBe(200)
+    const [first, second] = await steps()
+    expect(first!.prompt).toContain("temporary bootstrap")
+    expect(second!.pid).toBe(first!.pid)
+    expect(blocks(unpack(second!.prompt)[0]!)).toEqual(blocks(next))
+    expect(unpack(second!.prompt)).toHaveLength(1)
+  })
+
   it("only loads cold history in multiple steps when explicitly enabled", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     const { send, steps, runtime } = await fixture()
@@ -349,6 +363,30 @@ describe("Antigravity context budgeting", () => {
     const result = await send([text("SKIP_TOOLS first"), assistant("READY"), text("\u6f22".repeat(20000))])
     expect(result.status).toBe(400)
     expect(await steps()).toHaveLength(1)
+  })
+
+  for (const limit of ["step", "context"] as const) it(`replays a complete pending tool batch that exceeds the warm ${limit} budget`, async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
+    process.env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS = "120000"
+    const { send, steps, runtime } = await fixture()
+    const messages = [text(limit === "context" ? "OCCUPANCY_TOOL:1:119000:100" : "Run lookup")]
+    const first = await send(messages)
+    expect(first.status).toBe(200)
+    const reply = await first.json() as { content: AgBlock[] }
+    const call = reply.content.find(block => block.type === "tool_use")!
+    const owner = runtime.toolOwners.get(call.id)!
+    const result: AgBlock = { type: "tool_result", tool_use_id: call.id, content: limit === "step" ? "r".repeat(311163) : "r".repeat(8000) }
+    const history: AgMessage[] = [...messages, { role: "assistant", content: reply.content }, { role: "user", content: [result] }]
+    const response = await send(history)
+    expect(response.status).toBe(200)
+    await owner.settled
+    const frames = await steps()
+    expect(frames.at(-1)!.pid).not.toBe(frames[0]!.pid)
+    expect(owner.delivered.map(delivered => delivered.id)).toEqual([call.id])
+    expect(runtime.requests[0]?.continuation).toBe("history-replay")
+    expect(runtime.hasConsumedTool(call.id)).toBe(true)
+    if (limit === "step") expect(reassemble(frames.slice(1).map(frame => frame.prompt), 3, 1)).toEqual(result)
+    else expect(unpack(frames.at(-1)!.prompt)).toEqual(history.map(message => ({ ...message, content: blocks(message) })))
   })
 
   it("rejects an oversized client tool result before the CLI can receive it", async () => {

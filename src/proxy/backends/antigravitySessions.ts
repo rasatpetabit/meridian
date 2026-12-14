@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { AntigravityOptions } from '../types'
-import { contractKey, exactHistoryKey, historyKey, hasAgImages, type AgRequest, type AgMessage } from './antigravityProtocol'
+import { contractKey, exactHistoryKey, historyKey, continuationHistoryKey, hasAgImages, type AgRequest, type AgMessage } from './antigravityProtocol'
 import type { AgState } from './antigravityState'
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/)
 const snapshot = z.object({
@@ -59,7 +59,7 @@ export class AgNativeSessions {
   eligible(request: AgRequest) {
     return this.options.reuseConversations !== false && !this.options.allowNativeBrowser && !this.options.allowNativeSubagents && !request.output_config?.format && !request.stop_sequences?.length && !hasAgImages(request.messages)
   }
-  private key(request: AgRequest, messages: AgMessage[], history = historyKey) {
+  private key(request: AgRequest, messages: AgMessage[], history = continuationHistoryKey) {
     return createHash('sha256').update(contractKey(request) + history(messages)).digest('hex')
   }
   claim(request: AgRequest): AgNativeSnapshot | undefined {
@@ -67,11 +67,14 @@ export class AgNativeSessions {
     const count = request.messages.findLastIndex(message => message.role === 'assistant') + 1
     if (!count || count === request.messages.length || !request.messages.slice(count).every(message => message.role === 'user')) return
     const prefix = request.messages.slice(0, count)
-    const key = this.key(request, prefix)
-    let json = this.state.take('native-sessions', key, '')
-    if (!json) {
-      const previous = this.key(request, prefix, exactHistoryKey)
-      if (previous !== key) json = this.state.take('native-sessions', previous, '')
+    const tried = new Set<string>()
+    let json: string | undefined
+    for (const history of [continuationHistoryKey, historyKey, exactHistoryKey]) {
+      const key = this.key(request, prefix, history)
+      if (tried.has(key)) continue
+      tried.add(key)
+      json = this.state.take('native-sessions', key, '')
+      if (json) break
     }
     if (!json) return
     const value = snapshot.parse(JSON.parse(json))

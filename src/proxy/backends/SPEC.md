@@ -86,24 +86,32 @@ result duplicate guards and response snapshots remain in force; native-capabilit
 
 ## History identity
 
-`historyKey` (`antigravityProtocol.ts`) decides whether a request continues a
-pending tool turn, reuses a warm process, restores a saved conversation or
-matches a saved answer. It compares roles and blocks exactly, except that
-assistant text blocks are compared with leading and trailing whitespace
-trimmed. Some clients trim the assistant narration they send back, typically a
+History comparison (`antigravityProtocol.ts`) compares roles and blocks
+exactly, except that assistant text blocks are compared with leading and
+trailing whitespace trimmed. Some clients trim the assistant narration they send back, typically a
 trailing newline before a tool call. Compared exactly, that read as a changed
 history: with native grants off the warm process was retired and the whole
 history replayed cold (`history-replay`); with native grants on the request
 returned 409. Whitespace around text the model already produced does not change
 what the conversation said, so the process continues. Only the comparison
 trims; the history Meridian keeps, renders and replays is unchanged. Inner
-whitespace, user and system text, tool calls and tool results stay exact.
+whitespace, system text and tool calls stay exact.
 
-Durable answers, native session prefixes and interrupted retry permits written
-before normalization remain readable through an exact lookup with the previous
-key. New records use the normalized key. Exact unfinished request guards are
-still recognized as uncertain after an upgrade, and using a retry permit
-clears both key forms for the request. The original scopes and expiry apply.
+With native capability grants off, comparing an already-delivered conversation
+prefix for pending tools, warm reuse or native restore also ignores complete,
+case-sensitive `<system-reminder>` spans folded into historical user text or
+text inside tool results. The client must identify and fold transient context
+into an existing message; the proxy does not guess which messages are transient.
+Reminder bytes are still rendered on new inputs, in tool replies and in cold
+replay. The comparison does not skip messages or blocks, change tool IDs or
+arguments, ignore edits to ordinary tool output, or relax request fingerprints
+for answer replay, unfinished requests or interrupted retry permits.
+
+Saved native prefixes fall back to the prior assistant-whitespace key and then
+the exact key. Durable answers and interrupted retry permits written before
+assistant whitespace normalization still support exact lookup. Exact unfinished
+request guards are still recognized as uncertain, and using a retry permit clears
+both key forms for the request. The original scopes and expiry apply.
 
 ## Input and context budgets
 
@@ -151,8 +159,12 @@ digests were already delivered on that conversation. Changed schemas, including
 `meridian_parallel` when its enum changes, are sent again. Snapshots store those
 digests; a snapshot without them does not omit setup. With chunked replay on, a
 warm or restored continuation that still exceeds the input step is retired and
-replayed from scratch instead of returning a step-limit error. Chunked replay off
-keeps that error.
+replayed from scratch instead of returning a step-limit error. For a matched
+pending tool batch, a step or context budget refusal before any result is
+released follows the same joined recovery path, provided native grants are off
+and no structured output is requested. The old process sees none of the results;
+the replacement reads the validated batch as completed history. Chunked replay
+off keeps the existing refusal.
 
 The experimental path denies actions during priming, requires a new indexed
 input marker for each step and excludes priming text and usage from the client
@@ -160,10 +172,12 @@ answer. Structured output and native capability grants use the single-input
 policy. Priming failures do not retry automatically; a normally completed
 priming step need not emit a visible acknowledgement.
 
-Client usage on Messages and translated OpenAI routes reports the last
-usage-bearing step's uncached and cached input and sums the response's output
-across steps. Request telemetry sums usage across all observed steps, including
-priming; these totals measure work across the request, not context occupancy.
+Client usage on Messages and translated OpenAI routes reports the uncached and
+cached input pair from the last step that reported either input field and sums
+the response's output across steps. An output-only step does not erase the input
+pair; a later uncached input report does replace the previous cache count.
+Request telemetry sums usage across all observed steps, including priming;
+these totals measure work across the request, not context occupancy.
 
 ## Request normalization
 

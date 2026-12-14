@@ -66,6 +66,32 @@ test("claims a native-session prefix written with the old exact key", () => {
   }
 })
 
+test("claims a saved conversation after a folded user reminder disappears without relaxing answer identity", () => {
+  const directory = mkdtempSync(join(tmpdir(), "agy-native-reminder-"))
+  const path = join(directory, "state.sqlite")
+  const state = new AgState(path)
+  try {
+    const sessions = new AgNativeSessions(state, path, {})
+    const workspace = join(sessions.directory, "conversation-fixture")
+    mkdirSync(workspace)
+    const [user, assistant] = request.messages
+    const earlier = [{ role: "user" as const, content: "<system-reminder>temporary</system-reminder>" + user!.content }, assistant!]
+    const snapshot = { conversationId: randomUUID(), workspace, count: earlier.length }
+    sessions.save(request, earlier, snapshot)
+    expect(sessions.claim(request)).toEqual(snapshot)
+    expect(sessions.claim(request)).toBeUndefined()
+
+    const changed = { ...request, messages: [...earlier, request.messages.at(-1)!] }
+    const store = new AgCompletedAnswers(state)
+    store.put(changed, "fixture-scope", answer, "identified")
+    expect(() => store.get(request, "fixture-scope", "identified")).toThrow("different request")
+    expect(store.get(request, "fixture-scope")).toBeUndefined()
+  } finally {
+    state.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 test("consumes an exact continuation retry permit written before history normalization", () => {
   const directory = mkdtempSync(join(tmpdir(), "agy-continuation-upgrade-"))
   const runtime = new AntigravityRuntime({ statePath: join(directory, "state.sqlite") })

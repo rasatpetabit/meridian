@@ -379,12 +379,40 @@ export function exactHistoryKey(messages: AgMessage[]): string {
 /** Conversation identity for continuation and reuse. Boundary whitespace of
  *  assistant text is not part of it; see the backend SPEC, *History identity*. */
 export function historyKey(messages: AgMessage[]): string {
+  return historyIdentity(messages, false)
+}
+
+function stripReminders(text: string): string {
+  const startTag = "<system-reminder>", endTag = "</system-reminder>"
+  let from = 0, plain = ""
+  while (true) {
+    const start = text.indexOf(startTag, from)
+    if (start === -1) return plain + text.slice(from)
+    const end = text.indexOf(endTag, start + startTag.length)
+    if (end === -1) return plain + text.slice(from)
+    plain += text.slice(from, start)
+    from = end + endTag.length
+  }
+}
+
+function historyIdentity(messages: AgMessage[], ignoreReminders: boolean): string {
   return stable(messages.map(m => ({
     role: m.role,
-    content: m.role === "assistant"
-      ? blocks(m).map(block => block.type === "text" ? { ...block, text: block.text.trim() } : block)
-      : blocks(m),
+    content: blocks(m).map(block => {
+      if (m.role === "assistant") return block.type === "text" ? { ...block, text: block.text.trim() } : block
+      if (!ignoreReminders) return block
+      if (block.type === "text" && !syntheticSteering.has(block)) return { ...block, text: stripReminders(block.text) }
+      if (block.type === "tool_result" && typeof block.content === "string") return { ...block, content: stripReminders(block.content) }
+      if (block.type === "tool_result" && Array.isArray(block.content)) return {
+        ...block, content: block.content.map(part => part.type === "text" ? { ...part, text: stripReminders(part.text) } : part),
+      }
+      return block
+    }),
   })))
+}
+
+export function continuationHistoryKey(messages: AgMessage[]): string {
+  return historyIdentity(messages, true)
 }
 export function contractKey(request: AgRequest): string {
   return stable({ session: request.meridian_session_key, grammars: request.meridian_tool_grammars, model: request.model, system: request.system, tools: request.tools, max_tokens: request.max_tokens, thinking: request.thinking, stop_sequences: request.stop_sequences, output_config: request.output_config })
@@ -589,7 +617,7 @@ export function renderAgPromptWithinLimit(request: AgRequest, nativeTools: strin
 export type AgEvent =
   | { kind: "text"; text: string }
   | { kind: "tool"; call: AgCall }
-  | { kind: "usage"; input: number; output: number; cache: number }
+  | { kind: "usage"; input?: number; output: number; cache?: number }
   | { kind: "end" }
   | { kind: "error"; error: Error }
 

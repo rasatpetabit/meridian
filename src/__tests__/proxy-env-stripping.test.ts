@@ -226,8 +226,8 @@ describe("SDK model pin injection (fixes #419)", () => {
     // Bare alias: no envOverride kicks in, so the canonical pin is exercised.
     await post(app, { ...BASIC_REQUEST, model: "sonnet" })
     expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe("claude-fable-5-1")
-    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-5")
-    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-5-5")
+    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-6")
+    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-5-6")
     expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe("claude-haiku-5-5")
     expect(capturedQueryOptions.env.CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK).toBeUndefined()
   })
@@ -235,9 +235,9 @@ describe("SDK model pin injection (fixes #419)", () => {
   it("explicit model requests disable alternate-model refusal fallback over inherited false", async () => {
     process.env.CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK = "false"
     const app = createTestApp()
-    const res = await post(app, { ...BASIC_REQUEST, model: "claude-opus-5-5" })
+    const res = await post(app, { ...BASIC_REQUEST, model: "claude-opus-5-6" })
     expect(res.status).toBe(200)
-    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-5")
+    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-6")
     expect(capturedQueryOptions.env.CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK).toBe("1")
     expect(capturedQueryOptions.env.CLAUDE_CODE_DISABLE_REFUSAL_RETRY).toBe(process.env.CLAUDE_CODE_DISABLE_REFUSAL_RETRY)
   })
@@ -281,10 +281,10 @@ describe("SDK model pin injection (fixes #419)", () => {
   // collapsed to the generic "sonnet" alias and resolved to Meridian's
   // canonical pin (claude-sonnet-4-6) instead of the requested version,
   // because envOverrides only special-cased opus/fable requests.
-  it("explicit claude-sonnet-5-5 requests pin the SDK env to sonnet-5-5", async () => {
+  it("explicit claude-sonnet-5-6 requests pin the SDK env to sonnet-5-6", async () => {
     const app = createTestApp()
-    await post(app, { ...BASIC_REQUEST, model: "claude-sonnet-5-5" })
-    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-5-5")
+    await post(app, { ...BASIC_REQUEST, model: "claude-sonnet-5-6" })
+    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-5-6")
   })
 
   it("explicit claude-sonnet-5 requests pin the SDK env to sonnet-5", async () => {
@@ -342,7 +342,7 @@ describe("SDK model pin injection (fixes #419)", () => {
   it("bare 'sonnet' alias requests do not set an envOverride, falling back to the canonical pin", async () => {
     const app = createTestApp()
     await post(app, { ...BASIC_REQUEST, model: "sonnet" })
-    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-5-5")
+    expect(capturedQueryOptions.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-5-6")
   })
 
   it("shell ANTHROPIC_DEFAULT_* values win over Meridian's pins", async () => {

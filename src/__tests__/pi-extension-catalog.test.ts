@@ -60,9 +60,9 @@ describe("Pi extension catalog parsing", () => {
   test("reads every Claude model Meridian advertises", () => {
     const parsed = parseCatalog(meridianCatalog())!
     expect(parsed.map(model => model.id)).toEqual(buildModelList(true, 0).map(model => model.id))
-    const opus = parsed.find(model => model.id === "claude-opus-5-5")!
+    const opus = parsed.find(model => model.id === "claude-opus-5-6")!
     expect(opus).toMatchObject({
-      name: "Claude Opus 5.5",
+      name: "Claude Opus 5.6",
       contextWindow: 1_000_000,
       imageInput: true,
       thinking: true,

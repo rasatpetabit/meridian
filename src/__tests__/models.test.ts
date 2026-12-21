@@ -459,7 +459,7 @@ describe("hasExtendedContext", () => {
 describe("sonnetHasNative1mContext (#1212)", () => {
   it("is true for Sonnet 5 and later, including the canonical pin", () => {
     expect(sonnetHasNative1mContext(CANONICAL_SONNET_MODEL)).toBe(true)
-    expect(sonnetHasNative1mContext("claude-sonnet-5-5")).toBe(true)
+    expect(sonnetHasNative1mContext("claude-sonnet-5-6")).toBe(true)
     expect(sonnetHasNative1mContext("claude-sonnet-5")).toBe(true)
     expect(sonnetHasNative1mContext("claude-sonnet-5[1m]")).toBe(true)
     expect(sonnetHasNative1mContext(" Claude-Sonnet-6-0 ")).toBe(true)
@@ -469,7 +469,7 @@ describe("sonnetHasNative1mContext (#1212)", () => {
     expect(sonnetHasNative1mContext("claude-sonnet-4-6")).toBe(false)
     expect(sonnetHasNative1mContext("claude-sonnet-4-5-20250929")).toBe(false)
     expect(sonnetHasNative1mContext("claude-sonnet-4-20250514")).toBe(false)
-    expect(sonnetHasNative1mContext("claude-opus-5-5")).toBe(false)
+    expect(sonnetHasNative1mContext("claude-opus-5-6")).toBe(false)
     expect(sonnetHasNative1mContext("sonnet")).toBe(false)
     expect(sonnetHasNative1mContext("")).toBe(false)
     expect(sonnetHasNative1mContext(undefined)).toBe(false)

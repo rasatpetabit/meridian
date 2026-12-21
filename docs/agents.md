@@ -428,7 +428,7 @@ Pi 1.0 and newer use the Meridian extension, which ships with Meridian:
 
 ```bash
 meridian setup --client pi
-pi --model meridian/claude-sonnet-5-5
+pi --model meridian/claude-sonnet-5-6
 ```
 
 On a Claude subscription, also install the
@@ -448,7 +448,7 @@ run `/reload`, then pick a model under the `meridian` provider with `/model`.
 If a directory Meridian did not install is already at that path, setup moves it
 to `~/.pi/agent/meridian-extension-backup-*` and prints where.
 
-Always name the provider (`meridian/claude-sonnet-5-5`). Pi 1.3 rejects a bare
+Always name the provider (`meridian/claude-sonnet-5-6`). Pi 1.3 rejects a bare
 model ID that more than one authenticated provider offers.
 
 The extension registers a `meridian` provider next to Pi's built-in
@@ -529,7 +529,7 @@ exist under both `anthropic` and `meridian`. To switch:
    `x-meridian-agent` for the `anthropic` provider; the Meridian extension does
    this for its own provider.
 3. Set `"defaultProvider": "meridian"` together with a `"defaultModel"` such
-   as `"claude-sonnet-5-5"` in `~/.pi/agent/settings.json`, or pick a
+   as `"claude-sonnet-5-6"` in `~/.pi/agent/settings.json`, or pick a
    `meridian/…` model with `/model`. Pi ignores `defaultProvider` without a
    `defaultModel`. A resumed session keeps the model it was using until you
    switch it.

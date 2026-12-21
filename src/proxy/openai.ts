@@ -1200,11 +1200,11 @@ export function buildModelList(extendedContextIncluded: boolean, now = Math.floo
   extendedContextIncluded = extendedContextIncluded && !disable1mContext
   return [
     {
-      id: "claude-sonnet-5-5",
+      id: "claude-sonnet-5-6",
       object: "model",
       created: now,
       owned_by: "anthropic",
-      display_name: "Claude Sonnet 5.5",
+      display_name: "Claude Sonnet 5.6",
       context_window: disable1mContext ? 200_000 : 1_000_000,
       capabilities: FULL_CAPABILITIES,
     },
@@ -1227,11 +1227,11 @@ export function buildModelList(extendedContextIncluded: boolean, now = Math.floo
       capabilities: FULL_CAPABILITIES,
     },
     {
-      id: "claude-opus-5-5",
+      id: "claude-opus-5-6",
       object: "model",
       created: now,
       owned_by: "anthropic",
-      display_name: "Claude Opus 5.5",
+      display_name: "Claude Opus 5.6",
       context_window: disable1mContext ? 200_000 : 1_000_000,
       capabilities: {
         ...FULL_CAPABILITIES,

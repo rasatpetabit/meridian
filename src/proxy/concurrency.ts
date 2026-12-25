@@ -178,15 +178,6 @@ export class AbortableSemaphore {
 }
 
 /**
- * One SDK subprocess budget per process, shared by every ProxyServer instance.
- *
- * The identity of the semaphore is stable — every caller gets the same object,
- * which is the whole point of a shared budget — but its limit is reconciled
- * against the environment on each call. Caching the limit at first use made the
- * value depend on which proxy happened to start first, so a later instance (or
- * a test that set MERIDIAN_MAX_CONCURRENT) was silently ignored.
- */
-/**
  * Per-profile SDK subprocess budgets. Every profile gets its own FIFO semaphore
  * so a burst on one account queues only that account instead of starving other
  * accounts' global permits.
@@ -301,6 +292,15 @@ export function tryAcquireCombinedLease(
   }
 }
 
+/**
+ * One SDK subprocess budget per process, shared by every ProxyServer instance.
+ *
+ * The identity of the semaphore is stable — every caller gets the same object,
+ * which is the whole point of a shared budget — but its limit is reconciled
+ * against the environment on each call. Caching the limit at first use made the
+ * value depend on which proxy happened to start first, so a later instance (or
+ * a test that set MERIDIAN_MAX_CONCURRENT) was silently ignored.
+ */
 export function getProcessSdkSemaphore(): AbortableSemaphore {
   const limit = resolveMaxConcurrent()
   if (!processSdkSemaphore) {

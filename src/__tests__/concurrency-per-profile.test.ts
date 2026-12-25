@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { startProxyServer } from "../proxy/server.js"
 import {
   AbortableSemaphore,
   ProfileSemaphorePool,
@@ -156,5 +157,25 @@ describe("per-profile concurrency semaphore", () => {
     const samePool = getProcessProfileSemaphorePool()
     expect(samePool).toBe(pool)
     expect(pool!.forProfile("personal").limit).toBe(8)
+  })
+
+  test("ProxyServer exposes sdkProfiles on /inflight when maxConcurrentPerProfile is enabled", async () => {
+    const server = await startProxyServer({
+      port: 0,
+      host: "127.0.0.1",
+      silent: true,
+      maxConcurrent: 4,
+      maxConcurrentPerProfile: 2,
+    })
+    try {
+      const addr = server.server.address()
+      const boundPort = typeof addr === "object" && addr ? addr.port : 0
+      const res = await fetch(`http://127.0.0.1:${boundPort}/inflight`)
+      expect(res.status).toBe(200)
+      const body = (await res.json()) as { sdkProfiles?: Record<string, unknown> }
+      expect(body.sdkProfiles).toEqual({})
+    } finally {
+      await server.close()
+    }
   })
 })

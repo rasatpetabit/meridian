@@ -56,7 +56,15 @@ import {
   currentCacheKeepaliveSessionId,
   type CacheKeepaliveRecipe,
 } from "./cacheKeepaliveRunner"
-import { AbortableSemaphore, getProcessSdkSemaphore, type SemaphoreLease } from "./concurrency"
+import {
+  AbortableSemaphore,
+  ProfileSemaphorePool,
+  acquireCombinedLease,
+  getProcessProfileSemaphorePool,
+  getProcessSdkSemaphore,
+  tryAcquireCombinedLease,
+  type SemaphoreLease,
+} from "./concurrency"
 import { InflightRegistry, isLoopbackPeer, onResponseDone, type InflightHandle } from "./inflight"
 import { plog, setProxyDiagnosticSink, setProxyLogSilent } from "./operationalLog"
 import { AdmissionHold, parseDrainOptions, type AdmissionReservation } from "./admissionHold"
@@ -406,6 +414,8 @@ interface RequestMeta {
   admissionAdapter?: ReturnType<typeof detectAdapter>
   /** Permanently retain the session lease when mandatory durable cleanup fails. */
   retainSessionTurnFence?: () => void
+  /** Resolved profile ID for this attempt (drives per-profile concurrency gating). */
+  profileId?: string
   /** This request's `GET /inflight` entry; shared by every failover attempt. */
   inflight?: InflightHandle
   /**
@@ -1020,6 +1030,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const sdkSemaphore = finalConfig.maxConcurrent !== undefined
     ? new AbortableSemaphore(finalConfig.maxConcurrent)
     : getProcessSdkSemaphore()
+  const profileSemaphores = finalConfig.maxConcurrentPerProfile !== undefined
+    ? new ProfileSemaphorePool(finalConfig.maxConcurrentPerProfile)
+    : getProcessProfileSemaphorePool()
   const responseCompletions = new WeakMap<Response, Promise<void>>()
 
   // Graceful shutdown (#drain): once true, handleWithQueue fast-fails new
@@ -1263,7 +1276,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const leaveSdkQueue = requestMeta.inflight?.enterQueue()
     let lease: SemaphoreLease
     try {
-      lease = await sdkSemaphore.acquire(signal)
+      const profileSemaphore = profileSemaphores?.forProfile(requestMeta.profileId ?? "default")
+      lease = await acquireCombinedLease(profileSemaphore, sdkSemaphore, signal)
     } catch (error) {
       requestMeta.sdkQueueWaitMs += Date.now() - acquireStartedAt
       throw error
@@ -1400,7 +1414,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     beat: createCacheKeepaliveRunner({
       // Never the last free permit: a client turn arriving mid-beat must not
       // wait behind it.
-      tryAcquirePermit: () => sdkSemaphore.tryAcquire(1),
+      tryAcquirePermit: (profileId) =>
+        tryAcquireCombinedLease(profileSemaphores?.forProfile(profileId ?? "default"), sdkSemaphore, 1),
       runQuery: (params, signal, lease) => runGatedSdkQuery(params, signal, lease, "cache_keepalive", []),
       pinTranscript: (locator) => pinActiveSessionGcLocators(locator),
       isDraining: () => draining,
@@ -2833,6 +2848,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Also identifies failure telemetry; priority retries resolve each account here.
         resolvedProfileId = profile.id
         attributedProfileId = profile.id
+        requestMeta.profileId = profile.id
 
         // Attribution for /telemetry: how this account was chosen. One header
         // read, one flag and a pure call — the chain itself is assembled on
@@ -3840,7 +3856,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const msgCount = Array.isArray(body.messages) ? body.messages.length : 0
         const toolCount = body.tools?.length ?? 0
         const sdkSnapshot = sdkSemaphore.snapshot
-        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
+        const profileSdkSnapshot = profileSemaphores?.snapshot(profile.id)
+        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued}${profileSdkSnapshot ? ` profileSdkActive=${profileSdkSnapshot.active}/${profileSdkSnapshot.limit} profileSdkQueued=${profileSdkSnapshot.queued}` : ""} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
         plog(`[PROXY] ${requestLogLine} msgs=${msgSummary}`)
         diagnosticLog.session(`${requestLogLine}`, requestMeta.requestId)
 
@@ -10496,6 +10513,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       ]),
       draining: admissionHold.active,
       drain: admissionHold.snapshot(),
+      ...(profileSemaphores ? { sdkProfiles: profileSemaphores.snapshots() } : {}),
     })
   })
 

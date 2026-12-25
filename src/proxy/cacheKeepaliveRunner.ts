@@ -81,7 +81,7 @@ export function currentCacheKeepaliveSessionId(recipe: CacheKeepaliveRecipe): st
 
 export interface CacheKeepaliveRunnerDeps {
   /** Take an SDK permit now, or not at all. A beat never queues for one. */
-  tryAcquirePermit: () => SemaphoreLease | undefined
+  tryAcquirePermit: (profileId?: string) => SemaphoreLease | undefined
   /**
    * Run the query on the server's gated SDK path: process gate, close and
    * join before the generator finishes. The permit is the one taken above.
@@ -151,7 +151,7 @@ export function createCacheKeepaliveRunner(deps: CacheKeepaliveRunnerDeps) {
     } catch {
       return skip("transcript-unpinnable", "stop")
     }
-    const lease = deps.tryAcquirePermit()
+    const lease = deps.tryAcquirePermit(recipe.profileId)
     if (!lease) {
       releasePin()
       return skip("no-free-permit", "retry")

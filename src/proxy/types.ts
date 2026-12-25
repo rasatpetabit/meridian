@@ -14,6 +14,7 @@ export interface AntigravityOptions {
   /** Map numeric client thinking budgets to approximate Gemini effort variants. */
   adaptThinkingBudgets?: boolean
   maxConcurrent?: number
+  maxConcurrentPerProfile?: number
   turnTimeoutMs?: number
   /** Retain matching ordinary conversations in a live official CLI process. */
   reuseConversations?: boolean
@@ -64,6 +65,7 @@ export interface ProxyConfig {
    * budget per instance.
    */
   maxConcurrent?: number
+  maxConcurrentPerProfile?: number
 }
 
 /** Read backend selection at instance creation, rather than module import. */

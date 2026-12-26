@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test"
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -321,6 +321,15 @@ it("pre-BEGIN canonicalization reaches callback store pins without changing call
 it("two real Node publishers: one mapping CAS winner, no partial rows (N=10)", async () => {
   const build = await buildNodeFixture("bookkeeping-publication-process.ts", "publication.mjs", directory)
   expect(build.success).toBe(true)
+  // Bun also fills in process.versions.node, so a reported version number alone
+  // cannot prove the publishers are real Node: probe the `node` they resolve and
+  // require it to be a non-Bun runtime at or above the package.json engines floor.
+  const probe = spawnSync("node", ["-p",
+    "JSON.stringify({node: process.versions.node, bun: process.versions.bun ?? null})"], { encoding: "utf8" })
+  expect(probe.status).toBe(0)
+  const node = JSON.parse(probe.stdout) as { node: string; bun: string | null }
+  expect(node.bun).toBeNull()
+  expect(Number(node.node.split(".")[0])).toBeGreaterThanOrEqual(22)
   const results: unknown[] = []
   for (let iteration = 0; iteration < 10; iteration++) {
     const locators = await Promise.all([0, 1].map((id) =>
@@ -357,7 +366,7 @@ it("two real Node publishers: one mapping CAS winner, no partial rows (N=10)", a
       const outcomes = await Promise.all(workers.map((worker) => worker.exit))
       expect(outcomes.filter((value) => typeof value.result === "string" && value.result !== "busy")).toHaveLength(1)
       expect(outcomes.filter((value) => value.result === false || value.result === "busy")).toHaveLength(1)
-      expect(outcomes.every((value) => value.node.startsWith("22."))).toBe(true)
+      expect(outcomes.every((value) => value.node === node.node)).toBe(true)
       expect(handle.reader.all("SELECT key FROM mappings WHERE key=?", key)).toHaveLength(1)
       expect(handle.reader.all("SELECT * FROM mapping_pins WHERE mapping_key=?", key)).toHaveLength(1)
       for (const [id, loc] of locators.entries()) {

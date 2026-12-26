@@ -40,15 +40,22 @@ import type {
   SummaryPayload,
 } from "../telemetry/cliDashboard"
 
-/** A wedged port must not hang the CLI: every request is bounded by this. */
-export const PROBE_TIMEOUT_MS = 2000
+/**
+ * A wedged port must not hang the CLI: every request is bounded by this.
+ * Generous because a live instance on an overloaded host can take seconds to
+ * answer; a port with no listener refuses at once and never waits this long.
+ */
+export const PROBE_TIMEOUT_MS = 10_000
 
 export type ProbeResult =
   | { kind: "meridian"; snapshot: DashboardSnapshot }
   /** Something answered, and it was not Meridian. */
   | { kind: "foreign"; description: string }
-  /** Nothing answered, or the probe timed out. Treated as not-Meridian. */
-  | { kind: "unreachable"; description: string }
+  /**
+   * Nothing answered. `timedOut` separates silence from a refusal: a slow
+   * Meridian looks like this too, so it must not be reported as absent.
+   */
+  | { kind: "unreachable"; description: string; timedOut?: true }
 
 export interface ProbeOptions {
   timeoutMs?: number
@@ -133,21 +140,25 @@ async function readJson(
   apiKey?: string,
 ): Promise<
   | { ok: true; status: number; statusText: string; body: unknown; headers: Headers }
-  | { ok: false; reason: string }
+  | { ok: false; reason: string; timedOut?: true }
 > {
+  const signal = AbortSignal.timeout(timeoutMs)
   try {
     const response = await fetchImpl(url, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
       headers: apiKey ? { "x-api-key": apiKey } : undefined,
     })
     let body: unknown = null
     try {
       body = await response.json()
-    } catch {
+    } catch (err) {
+      // A reply cut off by the deadline identifies nobody, foreign or ours.
+      if (signal.aborted) throw err
       body = null
     }
     return { ok: true, status: response.status, statusText: response.statusText, body, headers: response.headers }
   } catch (err) {
+    if (signal.aborted) return { ok: false, reason: `no complete reply within ${timeoutMs / 1000}s`, timedOut: true }
     return { ok: false, reason: err instanceof Error ? err.message : String(err) }
   }
 }
@@ -189,7 +200,9 @@ export async function probeMeridian(host: string, port: number, options: ProbeOp
   const base = probeUrlBase(host, port)
 
   const health = await readJson(fetchImpl, `${base}/health`, timeoutMs, apiKey)
-  if (!health.ok) return { kind: "unreachable", description: health.reason }
+  if (!health.ok) {
+    return { kind: "unreachable", description: health.reason, ...(health.timedOut ? { timedOut: true } : {}) }
+  }
   if (!isMeridianHealthBody(health.body)) {
     return {
       kind: "foreign",
@@ -229,6 +242,13 @@ export function formatStatusMessage(result: ProbeFailure, host: string, port: nu
     return [
       `Error: http://${host}:${port} is not Meridian (${result.description}).`,
       `  Something else owns that port. Point at the right one: MERIDIAN_PORT=<port> meridian status`,
+    ].join("\n")
+  }
+  if (result.timedOut) {
+    return [
+      `Error: http://${host}:${port} did not answer (${result.description}).`,
+      `  Meridian may be running but slow to answer, for example on an overloaded host.`,
+      `  Try again before starting another instance.`,
     ].join("\n")
   }
   return [

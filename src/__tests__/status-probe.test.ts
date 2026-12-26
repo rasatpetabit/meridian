@@ -200,12 +200,13 @@ describe("probeMeridian", () => {
     expect(result.kind).toBe("foreign")
   })
 
-  it("treats a refused or wedged port as unreachable", async () => {
+  it("treats a refused port as unreachable, and not as a timeout", async () => {
     const { impl } = stubFetch({})
     const result = await probeMeridian("127.0.0.1", 3456, { fetchImpl: impl })
     expect(result.kind).toBe("unreachable")
     if (result.kind !== "unreachable") throw new Error("unreachable")
     expect(result.description).toContain("ECONNREFUSED")
+    expect(result.timedOut).toBeUndefined()
   })
 
   it("does not hang on a port that accepts and never answers", async () => {
@@ -215,8 +216,26 @@ describe("probeMeridian", () => {
       })) as unknown as typeof fetch
     const started = Date.now()
     const result = await probeMeridian("127.0.0.1", 3456, { fetchImpl: impl, timeoutMs: 50 })
-    expect(result.kind).toBe("unreachable")
+    expect(result).toEqual({ kind: "unreachable", description: "no complete reply within 0.05s", timedOut: true })
     expect(Date.now() - started).toBeLessThan(2000)
+  })
+
+  it("reports a timeout, not a stranger, when a real reply stalls after its headers", async () => {
+    const { createServer } = await import("node:http")
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.write('{"status":"healthy",')
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const address = server.address()
+      if (address === null || typeof address === "string") throw new Error("expected a TCP address")
+      const result = await probeMeridian("127.0.0.1", address.port, { timeoutMs: 500 })
+      expect(result).toEqual({ kind: "unreachable", description: "no complete reply within 0.5s", timedOut: true })
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })
 
@@ -261,6 +280,18 @@ describe("messages", () => {
     const message = formatStatusMessage({ kind: "unreachable", description: "ECONNREFUSED" }, "127.0.0.1", 3456)
     expect(message).toContain("no Meridian instance is listening")
     expect(message).not.toContain("already in use")
+  })
+
+  it("does not claim a slow instance is absent, or invite starting a second one", () => {
+    const message = formatStatusMessage(
+      { kind: "unreachable", description: "no complete reply within 10s", timedOut: true },
+      "127.0.0.1",
+      3456,
+    )
+    expect(message).toContain("http://127.0.0.1:3456 did not answer (no complete reply within 10s)")
+    expect(message).toContain("running but slow to answer")
+    expect(message).not.toContain("no Meridian instance is listening")
+    expect(message).not.toContain("Start one with")
   })
 
   it("tells a `status` pointed at a stranger what it found", () => {
